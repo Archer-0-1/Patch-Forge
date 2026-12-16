@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Publish self-contained SteamSidecar
+        shell: pwsh
+        run: |
+          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r win-x64 -o steam-sidecar/publish-out
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item steam-sidecar/publish-out/SteamSidecar.exe src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe -Force
+
+      - name: Run Rust test suite
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Install frontend dependencies & build
+        run: |
+          npm ci
+          npm run build

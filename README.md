@@ -1,0 +1,91 @@
+# PatchForge v1.0 — Crash-Safe In-Place Steam Patcher
+
+**PatchForge** updates massive Unreal Engine 5 games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188 GB of temporary SSD space just to apply a 500 MB patch).
+
+---
+
+## Why PatchForge?
+
+| Feature | Steam Updater | PatchForge v1.0 |
+|---|---|---|
+| Staging disk overhead for a 500 MB UE5 patch | ~180+ GB duplicate copy | **~550 MB** (diff + 32 MB WAL window) |
+| NVMe chunk move pattern | Uncoalesced per-chunk staging | **Extent coalescing** (adjacent shifts merged into sequential runs) |
+| Overlapping chunk cycles | Temp staging files | **RAM scratchpool** (512 MB – 16 GB) + streamed disk fallback |
+| Power-loss / crash safety | Re-validates / re-stages | **Double-buffered WAL (`PFORGE02`)** with SHA-1 window verification |
+| Steam account credentials | Steam client session | **QR Mobile Guard login**, encrypted locally via **Windows DPAPI** |
+
+---
+
+## Key Capabilities (v1.0)
+
+1. **Extent Coalescing & Topological Move Scheduler:** Groups thousands of 1 MB Steam manifest chunks with matching displacement into contiguous sequential I/O extents and breaks dependency cycles in RAM.
+2. **Double-Buffered Crash-Safe WAL (`PFORGE02`):** Alternates active 32 MB redo windows across `.wal.win.0` / `.wal.win.1` with SHA-1 verification and build-fingerprint guards so interrupted patches resume cleanly without corrupting files.
+3. **Multi-Drive Steam & Custom Library Discovery:** Automatically scans Windows Registry (`HKCU` & `HKLM`), `libraryfolders.vdf`, standard drive paths (`C:`–`Z:`), beta branches, and user-added custom Steam library folders.
+4. **Pre-Flight Safety Guards:** Blocks patching if Steam or any process inside the game folder is running, spot-checks old-build SHA-1s before mutating bytes, checks free disk space on both game and cache drives, and cleans Steam's queued staging residuals (`appmanifest_*.acf` + `downloading/`).
+5. **Self-Contained Sidecar:** Bundles a single-file self-contained `SteamSidecar` (`.NET 8` + `SteamKit2 3.5.0`) so end users do **not** need the .NET runtime installed.
+6. **Built-in Engine Self-Test:** Run a 32–128 MB synthetic UE5 crash-recovery benchmark on a temporary dummy file right inside the app before ever touching your game.
+
+---
+
+## End-User Installation (Windows 10/11 x64)
+
+1. Download **`PatchForge_1.0.0_x64-setup.exe`** (or the portable `.zip`) from the [GitHub Releases](https://github.com/Archer-0-1/Patch-Forge/releases/latest) page.
+2. Run the installer (per-user install, no admin required; automatically ensures WebView2 runtime is present).
+3. Launch **PatchForge**, click **Steam QR Login**, scan with Steam Mobile Guard, and run **Pre-Flight Dry Run** on your game.
+4. Close Steam completely (System Tray → Exit Steam) and click **Apply In-Place Patch**.
+
+---
+
+## Building From Source (Windows)
+
+### Prerequisites
+- **Rust** (`rustup` / `cargo`): https://rustup.rs/
+- **Node.js 20+**: https://nodejs.org/
+- **.NET 8 SDK** (to build `steam-sidecar`): https://dotnet.microsoft.com/download/dotnet/8.0
+- **Visual Studio Build Tools (Desktop development with C++)**
+
+### One-Command Release Build
+```powershell
+.\scripts\build-release.ps1
+```
+This publishes the self-contained `SteamSidecar`, runs `cargo test`, builds the Vite frontend, and bundles `src-tauri/target/release/bundle/nsis/PatchForge_1.0.0_x64-setup.exe`.
+
+### Manual Steps
+```powershell
+# 1. Build self-contained SteamSidecar
+dotnet publish .\steam-sidecar\SteamSidecar.csproj -c Release -r win-x64 -o .\steam-sidecar\publish-out
+Copy-Item .\steam-sidecar\publish-out\SteamSidecar.exe .\src-tauri\binaries\SteamSidecar-x86_64-pc-windows-msvc.exe -Force
+
+# 2. Run Rust unit & crash-recovery tests
+cargo test --manifest-path .\src-tauri\Cargo.toml -- --nocapture
+
+# 3. Install frontend packages & run dev / build
+npm install
+npm run tauri dev     # development
+npm run tauri build   # release exe + NSIS installer
+```
+
+---
+
+## Safety Notes
+- Always exit **Steam** and close the target game before clicking **Apply In-Place Patch**.
+- **Safe WAL Mode (default)** preserves crash recovery via `.patchforge.wal` at the cost of a small 32 MB redo-window write per chunk window.
+- **Turbo Mode** disables the WAL journal for maximum NVMe speed; only use it when power and system stability are assured.
+- If a game directory is modified by non-Steam tools (e.g., manual binary edits), PatchForge aborts before touching any file and recommends **Steam → Verify integrity of game files**.
+
+---
+
+## Automated GitHub Releases
+
+Every version tag matching `v*` triggers `.github/workflows/release.yml` on `windows-latest` to publish the NSIS setup installer, portable `.zip`, and `SHA256SUMS.txt` to [Releases](https://github.com/Archer-0-1/Patch-Forge/releases).
+
+To bump versions, run tests, tag, and publish a new release automatically:
+```powershell
+.\scripts\cut-release.ps1 -Version 1.0.1
+```
+You can also re-run or publish a release manually from the **Actions → Release PatchForge** tab on GitHub.
+
+---
+
+## License
+MIT — see [LICENSE](LICENSE).
