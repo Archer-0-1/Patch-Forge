@@ -112,3 +112,13 @@ export interface LogEntry {
   level: "info" | "success" | "warn" | "error";
   message: string;
 }
+
+export interface UpdateCheckResult {
+  status: "available" | "up_to_date" | "error";
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseUrl: string;
+  installerUrl: string | null;
+  publishedAt: string | null;
+  error?: string;
+}

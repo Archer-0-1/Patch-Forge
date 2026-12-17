@@ -447,6 +447,42 @@ fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_release_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid URL format.".to_string());
+    }
+    let allowed = url.starts_with("https://github.com/Archer-0-1/Patch-Forge/")
+        || url.starts_with("https://objects.githubusercontent.com/");
+    if !allowed {
+        return Err("Blocked external URL outside PatchForge GitHub releases.".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    validate_release_url(&url)?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(&url).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn clear_patch_cache() -> Result<u64, String> {
     if IS_PATCHING.load(Ordering::SeqCst) {
@@ -1222,6 +1258,7 @@ pub fn run() {
             get_system_info,
             pick_folder,
             open_folder,
+            open_external_url,
             clear_patch_cache,
             list_installed_games,
             run_benchmark,
@@ -1233,4 +1270,31 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running PatchForge");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_release_url;
+
+    #[test]
+    fn release_url_validation_allows_only_patchforge_github_https() {
+        assert!(validate_release_url(
+            "https://github.com/Archer-0-1/Patch-Forge/releases/tag/v1.0.1"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/Archer-0-1/Patch-Forge/releases/download/v1.0.1/PatchForge_1.0.1_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "http://github.com/Archer-0-1/Patch-Forge/releases/latest"
+        )
+        .is_err());
+        assert!(validate_release_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_release_url(
+            "https://github.com/Archer-0-1/Patch-Forge/releases/latest & calc.exe"
+        )
+        .is_err());
+        assert!(validate_release_url("https://evil.example.com/setup.exe").is_err());
+    }
 }

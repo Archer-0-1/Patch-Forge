@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   FlaskConical,
   LogOut,
@@ -25,6 +26,8 @@ interface HeaderBarProps {
   onQrLogin: () => void;
   onSignOut: () => void;
   onRefresh: () => void;
+  availableUpdateVersion?: string | null;
+  onOpenUpdate?: () => void;
 }
 
 export function HeaderBar({
@@ -39,6 +42,8 @@ export function HeaderBar({
   onQrLogin,
   onSignOut,
   onRefresh,
+  availableUpdateVersion,
+  onOpenUpdate,
 }: HeaderBarProps) {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -100,6 +105,17 @@ export function HeaderBar({
       </div>
 
       <div className="flex items-center gap-2.5 shrink-0">
+        {availableUpdateVersion && onOpenUpdate && (
+          <button
+            type="button"
+            onClick={onOpenUpdate}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70"
+            title={`PatchForge v${availableUpdateVersion} is available on GitHub`}
+          >
+            <ArrowUpCircle className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>Update v{availableUpdateVersion}</span>
+          </button>
+        )}
         {steamRunning ? (
           <div
             role="status"

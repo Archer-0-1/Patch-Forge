@@ -48,7 +48,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
     $tag = "v$Version"
-    git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/tauri.conf.json steam-sidecar/SteamSidecar.csproj
+    git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json steam-sidecar/SteamSidecar.csproj
     git commit -m "Release $tag"
     if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
 

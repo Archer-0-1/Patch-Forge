@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
+  ExternalLink,
   Flame,
   FolderOpen,
   HardDrive,
@@ -14,6 +16,7 @@ import {
   Search,
   ShieldCheck,
 } from "lucide-react";
+import pkg from "../package.json";
 import { ActivityDrawer } from "./components/ActivityDrawer";
 import { DryRunPanel } from "./components/DryRunPanel";
 import { GameSidebar } from "./components/GameSidebar";
@@ -23,6 +26,7 @@ import { QrLoginModal } from "./components/QrLoginModal";
 import { SelfTestView } from "./components/SelfTestView";
 import { SettingsView } from "./components/SettingsView";
 import { formatBytes } from "./utils/format";
+import { checkForAppUpdate } from "./utils/updater";
 import type {
   AppSettings,
   AppView,
@@ -33,6 +37,7 @@ import type {
   SteamDiscoveryResult,
   SyntheticTestResult,
   SystemInfo,
+  UpdateCheckResult,
 } from "./types";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -74,13 +79,17 @@ export default function App() {
   const [benchRunning, setBenchRunning] = useState(false);
   const [benchResult, setBenchResult] = useState<SyntheticTestResult | null>(null);
 
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+
   const logSeq = useRef(1);
   const [statusLog, setStatusLog] = useState<LogEntry[]>([
     {
       id: 0,
       time: new Date().toLocaleTimeString(),
       level: "info",
-      message: "PatchForge v1.0.0 ready.",
+      message: `PatchForge v${pkg.version} ready.`,
     },
   ]);
 
@@ -127,8 +136,40 @@ export default function App() {
     }
   }, [addLog]);
 
+  const runUpdateCheck = useCallback(
+    async (manual = false) => {
+      setUpdateChecking(true);
+      const currentVer = pkg.version;
+      const res = await checkForAppUpdate(currentVer);
+      setUpdateInfo(res);
+      setUpdateChecking(false);
+
+      if (res.status === "available") {
+        setUpdateDismissed(false);
+        addLog(`Update available: PatchForge v${res.latestVersion} on GitHub Releases.`, "success");
+      } else if (manual && res.status === "up_to_date") {
+        addLog(`PatchForge v${currentVer} is up to date.`, "info");
+      } else if (manual && res.status === "error") {
+        addLog(`Update check failed: ${res.error ?? "unknown error"}`, "warn");
+      }
+    },
+    [addLog]
+  );
+
+  const handleOpenUrl = useCallback(
+    async (url: string) => {
+      try {
+        await invoke("open_external_url", { url });
+      } catch (err) {
+        addLog(`Could not open URL: ${String(err)}`, "warn");
+      }
+    },
+    [addLog]
+  );
+
   useEffect(() => {
     refreshSystem();
+    runUpdateCheck(false);
     const timer = setInterval(async () => {
       try {
         setSteamRunning(await invoke<boolean>("get_steam_status"));
@@ -471,7 +512,7 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none">
       <HeaderBar
-        version={systemInfo?.app_version ?? "1.0.0"}
+        version={systemInfo?.app_version ?? pkg.version}
         activeView={activeView}
         onChangeView={setActiveView}
         steamRunning={steamRunning}
@@ -482,6 +523,13 @@ export default function App() {
         onQrLogin={handleQrLogin}
         onSignOut={handleSignOut}
         onRefresh={refreshSystem}
+        availableUpdateVersion={
+          updateInfo?.status === "available" ? updateInfo.latestVersion : null
+        }
+        onOpenUpdate={() => {
+          setUpdateDismissed(false);
+          setActiveView("settings");
+        }}
       />
 
       {activeView === "patcher" && (
@@ -508,6 +556,50 @@ export default function App() {
                 >
                   <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
                   {closeBlockedMsg}
+                </div>
+              )}
+
+              {updateInfo?.status === "available" && !updateDismissed && (
+                <div
+                  role="status"
+                  className="px-4 py-3 rounded-xl bg-cyan-500/12 border border-cyan-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-cyan-100"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Download className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <span>
+                      <strong className="text-cyan-200">
+                        PatchForge v{updateInfo.latestVersion}
+                      </strong>{" "}
+                      is available on GitHub (current: v{updateInfo.currentVersion}).
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleOpenUrl(updateInfo.installerUrl ?? updateInfo.releaseUrl)
+                      }
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition"
+                    >
+                      <Download className="w-3 h-3" />
+                      Download Installer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenUrl(updateInfo.releaseUrl)}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Release Notes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUpdateDismissed(true)}
+                      className="text-zinc-400 hover:text-zinc-200 px-1"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -813,6 +905,11 @@ export default function App() {
           onClearCache={handleClearCache}
           onOpenFolder={(path) => invoke("open_folder", { path })}
           onSignOut={handleSignOut}
+          appVersion={systemInfo?.app_version ?? pkg.version}
+          updateChecking={updateChecking}
+          updateInfo={updateInfo}
+          onCheckUpdates={() => runUpdateCheck(true)}
+          onOpenUrl={handleOpenUrl}
         />
       )}
 
