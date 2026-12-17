@@ -29,7 +29,7 @@
 
 ## End-User Installation (Windows 10/11 x64)
 
-1. Download **`PatchForge_1.0.0_x64-setup.exe`** (or the portable `.zip`) from the [GitHub Releases](https://github.com/Archer-0-1/Patch-Forge/releases/latest) page.
+1. Download the latest **`PatchForge_<version>_x64-setup.exe`** (or portable `.zip`) from [GitHub Releases](https://github.com/Archer-0-1/Patch-Forge/releases/latest).
 2. Run the installer (per-user install, no admin required; automatically ensures WebView2 runtime is present).
 3. Launch **PatchForge**, click **Steam QR Login**, scan with Steam Mobile Guard, and run **Pre-Flight Dry Run** on your game.
 4. Close Steam completely (System Tray → Exit Steam) and click **Apply In-Place Patch**.
@@ -72,6 +72,17 @@ npm run tauri build   # release exe + NSIS installer
 - **Safe WAL Mode (default)** preserves crash recovery via `.patchforge.wal` at the cost of a small 32 MB redo-window write per chunk window.
 - **Turbo Mode** disables the WAL journal for maximum NVMe speed; only use it when power and system stability are assured.
 - If a game directory is modified by non-Steam tools (e.g., manual binary edits), PatchForge aborts before touching any file and recommends **Steam → Verify integrity of game files**.
+
+---
+
+## FAQ (SmartScreen, Security & Anti-Cheat)
+
+- **Why does Windows SmartScreen warn on first launch?**  
+  PatchForge is an independent free open-source app without a paid EV code-signing certificate. Every release binary on GitHub is built directly by public GitHub Actions CI from the open source code and ships with `SHA256SUMS.txt`. You can also build it yourself with `.\scripts\build-release.ps1`.
+- **Is Steam QR login safe?**  
+  PatchForge never asks for or sees your Steam password. It uses official Steam Mobile Guard QR authentication via `SteamKit2`, and encrypts the saved refresh token locally for your Windows user account via DPAPI (`CryptProtectData`). Nothing is transmitted to any third-party server.
+- **Can this trigger VAC or BattlEye bans?**  
+  No. PatchForge refuses to run if Steam or the game executable is running, never injects into Steam or any game process, and only writes Valve's official SHA-1-verified depot chunks before updating `appmanifest_*.acf`.
 
 ---
 

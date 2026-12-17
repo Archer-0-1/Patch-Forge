@@ -9,15 +9,15 @@ use engine::manifest::{
 };
 use engine::planner::build_file_plan;
 use engine::steam::{
-    discover_installed_games_with_extra, find_running_game_processes, free_space_for_path,
-    is_steam_running, set_active_wal_flag, update_appmanifest_acf, InstalledGame,
-    SteamDiscoveryResult,
+    check_acf_writable, discover_installed_games_with_extra, find_running_game_processes,
+    free_space_for_path, is_steam_running, same_volume, set_active_wal_flag,
+    update_appmanifest_acf, InstalledGame, SteamDiscoveryResult,
 };
 use engine::synthetic_test::{run_synthetic_crash_benchmark, SyntheticTestResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -146,7 +146,15 @@ fn cache_root(settings: &AppSettings) -> PathBuf {
     if let Some(ref custom) = settings.custom_cache_dir {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
+            let mut p = PathBuf::from(trimmed);
+            let already_scoped = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("PatchForgeCache"))
+                .unwrap_or(false);
+            if !already_scoped {
+                p = p.join("PatchForgeCache");
+            }
             if std::fs::create_dir_all(&p).is_ok() {
                 return p;
             }
@@ -157,6 +165,36 @@ fn cache_root(settings: &AppSettings) -> PathBuf {
         .join("PatchForge");
     let _ = std::fs::create_dir_all(&base);
     base
+}
+
+/// Safely joins a manifest-relative path under `root`, rejecting traversal, drive prefixes,
+/// NUL bytes, and rooted paths so an untrusted manifest cannot touch outside `install_root`.
+pub fn safe_join_relative(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err("Empty or invalid relative path in manifest.".to_string());
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!("Manifest path cannot be rooted: {}", rel));
+    }
+    let mut joined = root.to_path_buf();
+    let mut has_component = false;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => {
+                has_component = true;
+                joined.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Unsafe path component in manifest: {}", rel));
+            }
+        }
+    }
+    if !has_component {
+        return Err(format!("Manifest path resolves to install root: {}", rel));
+    }
+    Ok(joined)
 }
 
 fn work_dir_for(app_id: u32, settings: &AppSettings) -> PathBuf {
@@ -208,8 +246,12 @@ fn find_sidecar_exe() -> Option<PathBuf> {
         }
     }
     for name in names {
-        candidates.push(PathBuf::from("binaries").join(name));
-        candidates.push(PathBuf::from("src-tauri").join("binaries").join(name));
+        #[cfg(debug_assertions)]
+        {
+            candidates.push(PathBuf::from("binaries").join(name));
+            candidates.push(PathBuf::from("src-tauri").join("binaries").join(name));
+        }
+        let _ = name;
     }
 
     candidates.into_iter().find(|p| p.is_file())
@@ -387,19 +429,15 @@ async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            let prompt = title
-                .unwrap_or_else(|| "Select Folder".to_string())
-                .replace('\'', "''");
-            let ps = format!(
-                "Add-Type -AssemblyName System.Windows.Forms; \
+            let prompt = title.unwrap_or_else(|| "Select Folder".to_string());
+            let ps = "Add-Type -AssemblyName System.Windows.Forms; \
                 $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-                $d.Description = '{}'; \
+                $d.Description = $env:PATCHFORGE_DIALOG_TITLE; \
                 $d.UseDescriptionForTitle = $true; \
-                if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}",
-                prompt
-            );
+                if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
             let out = Command::new("powershell")
-                .args(["-NoProfile", "-STA", "-Command", &ps])
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .env("PATCHFORGE_DIALOG_TITLE", &prompt)
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| e.to_string())?;
@@ -423,8 +461,8 @@ async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err(format!("Folder does not exist: {}", path));
+    if !p.is_dir() {
+        return Err(format!("Path is not an existing directory: {}", path));
     }
     #[cfg(windows)]
     {
@@ -483,6 +521,24 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+pub fn clear_patch_cache_in_dir(cache: &Path) -> Result<u64, String> {
+    let mut freed = 0u64;
+    if cache.exists() {
+        for entry in std::fs::read_dir(cache).map_err(|e| e.to_string())?.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Only remove PatchForge's own per-app cache folders (`app_<appid>`), never unrelated user files
+            if p.is_dir() && name.starts_with("app_") {
+                let sz = dir_size_bytes(&p);
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    freed = freed.saturating_add(sz);
+                }
+            }
+        }
+    }
+    Ok(freed)
+}
+
 #[tauri::command]
 fn clear_patch_cache() -> Result<u64, String> {
     if IS_PATCHING.load(Ordering::SeqCst) {
@@ -490,18 +546,7 @@ fn clear_patch_cache() -> Result<u64, String> {
     }
     let settings = load_settings_internal();
     let cache = cache_root(&settings);
-    let freed = dir_size_bytes(&cache);
-    if cache.exists() {
-        for entry in std::fs::read_dir(&cache).map_err(|e| e.to_string())?.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-    Ok(freed)
+    clear_patch_cache_in_dir(&cache)
 }
 
 #[tauri::command]
@@ -629,7 +674,7 @@ async fn fetch_update_dry_run(
             serde_json::from_str(&bundle_str).map_err(|e| format!("Invalid plan JSON: {}", e))?;
 
         let install_root = Path::new(&game.full_install_path);
-        build_dry_run_report(
+        let mut report = build_dry_run_report(
             game.app_id,
             game.build_id,
             bundle.new_build_id,
@@ -637,7 +682,11 @@ async fn fetch_update_dry_run(
             ram_budget_mb,
             install_root,
             &work_dir,
-        )
+        )?;
+        if let Err(e) = check_acf_writable(Path::new(&game.acf_path)) {
+            report.warnings.push(e.to_string());
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -761,23 +810,32 @@ fn build_dry_run_report(
 
     let target_drive_free_bytes = free_space_for_path(install_root);
     let cache_drive_free_bytes = free_space_for_path(cache_dir);
+    let target_needed = wal_window.saturating_add(max_disk_spill).saturating_add(growth);
 
-    if target_drive_free_bytes > 0 {
-        let target_needed = wal_window.saturating_add(max_disk_spill).saturating_add(growth);
-        if target_drive_free_bytes < target_needed {
+    if same_volume(install_root, cache_dir) {
+        let combined_needed = total_dl_u.saturating_add(target_needed);
+        if target_drive_free_bytes > 0 && target_drive_free_bytes < combined_needed {
+            warnings.push(format!(
+                "Low free space on shared game + cache drive ({:.2} GB free; at least {:.2} GB needed for chunks + WAL + growth).",
+                target_drive_free_bytes as f64 / 1_073_741_824.0,
+                combined_needed as f64 / 1_073_741_824.0
+            ));
+        }
+    } else {
+        if target_drive_free_bytes > 0 && target_drive_free_bytes < target_needed {
             warnings.push(format!(
                 "Low free space on game drive ({:.2} GB free; at least {:.2} GB needed for in-place shift + growth).",
                 target_drive_free_bytes as f64 / 1_073_741_824.0,
                 target_needed as f64 / 1_073_741_824.0
             ));
         }
-    }
-    if cache_drive_free_bytes > 0 && cache_drive_free_bytes < total_dl_u {
-        warnings.push(format!(
-            "Low free space on chunk cache drive ({:.2} GB free; {:.2} GB uncompressed diff chunks needed).",
-            cache_drive_free_bytes as f64 / 1_073_741_824.0,
-            total_dl_u as f64 / 1_073_741_824.0
-        ));
+        if cache_drive_free_bytes > 0 && cache_drive_free_bytes < total_dl_u {
+            warnings.push(format!(
+                "Low free space on chunk cache drive ({:.2} GB free; {:.2} GB uncompressed diff chunks needed).",
+                cache_drive_free_bytes as f64 / 1_073_741_824.0,
+                total_dl_u as f64 / 1_073_741_824.0
+            ));
+        }
     }
 
     file_reports.sort_by(|a, b| {
@@ -833,6 +891,7 @@ async fn execute_live_patch(
 ) -> Result<String, String> {
     let install_root = PathBuf::from(&game.full_install_path);
     ensure_no_blocking_processes(&install_root, &game.name)?;
+    check_acf_writable(Path::new(&game.acf_path)).map_err(|e| e.to_string())?;
 
     let sidecar = find_sidecar_exe().ok_or_else(|| {
         "SteamSidecar.exe not found next to PatchForge. Reinstall or build steam-sidecar."
@@ -888,15 +947,55 @@ async fn execute_live_patch(
             &work_dir,
         )?;
 
-        if dry_summary.cache_drive_free_bytes > 0
-            && dry_summary.cache_drive_free_bytes < dry_summary.total_download_uncompressed
-        {
-            return Err(format!(
-                "Not enough free space in chunk cache ({}) — {:.2} GB free, {:.2} GB required.",
-                work_dir.display(),
-                dry_summary.cache_drive_free_bytes as f64 / 1_073_741_824.0,
-                dry_summary.total_download_uncompressed as f64 / 1_073_741_824.0
-            ));
+        let max_disk_spill = dry_summary
+            .files
+            .iter()
+            .map(|f| f.disk_spill_bytes)
+            .max()
+            .unwrap_or(0);
+        let growth = dry_summary.net_size_delta_bytes.max(0) as u64;
+        let wal_overhead = if fast_mode { 0 } else { 32 * 1024 * 1024u64 };
+        let target_needed = wal_overhead
+            .saturating_add(max_disk_spill)
+            .saturating_add(growth);
+        let headroom = 64 * 1024 * 1024u64;
+
+        if same_volume(&install_root, &work_dir) {
+            let combined_needed = dry_summary
+                .total_download_uncompressed
+                .saturating_add(target_needed)
+                .saturating_add(headroom);
+            if dry_summary.target_drive_free_bytes > 0
+                && dry_summary.target_drive_free_bytes < combined_needed
+            {
+                return Err(format!(
+                    "Not enough free space on shared game + cache drive ({:.2} GB free, {:.2} GB required for diff chunks + WAL + growth).",
+                    dry_summary.target_drive_free_bytes as f64 / 1_073_741_824.0,
+                    combined_needed as f64 / 1_073_741_824.0
+                ));
+            }
+        } else {
+            if dry_summary.cache_drive_free_bytes > 0
+                && dry_summary.cache_drive_free_bytes < dry_summary.total_download_uncompressed
+            {
+                return Err(format!(
+                    "Not enough free space in chunk cache ({}) — {:.2} GB free, {:.2} GB required.",
+                    work_dir.display(),
+                    dry_summary.cache_drive_free_bytes as f64 / 1_073_741_824.0,
+                    dry_summary.total_download_uncompressed as f64 / 1_073_741_824.0
+                ));
+            }
+            let target_req = target_needed.saturating_add(headroom);
+            if dry_summary.target_drive_free_bytes > 0
+                && dry_summary.target_drive_free_bytes < target_req
+            {
+                return Err(format!(
+                    "Not enough free space on game drive ({}) — {:.2} GB free, {:.2} GB required.",
+                    install_root.display(),
+                    dry_summary.target_drive_free_bytes as f64 / 1_073_741_824.0,
+                    target_req as f64 / 1_073_741_824.0
+                ));
+            }
         }
 
         let cdn_threads = if fast_mode { "32" } else { "16" };
@@ -1037,14 +1136,14 @@ async fn execute_live_patch(
 
             for new_f in &diff.new_manifest.files {
                 if new_f.is_directory() {
-                    let dir_path =
-                        install_root.join(new_f.filename.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let dir_path = safe_join_relative(&install_root, &new_f.filename)?;
                     let _ = std::fs::create_dir_all(dir_path);
                     continue;
                 }
                 if new_f.is_symlink() {
                     continue;
                 }
+                let _ = safe_join_relative(&install_root, &new_f.filename)?;
 
                 let old_f = old_map.get(new_f.filename.as_str()).copied();
                 let old_sz = old_f.map(|f| f.total_size).unwrap_or(0) as i128;
@@ -1066,8 +1165,7 @@ async fn execute_live_patch(
                     if old_f.is_directory() || new_names.contains(old_f.filename.as_str()) {
                         continue;
                     }
-                    let p = install_root
-                        .join(old_f.filename.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let p = safe_join_relative(&install_root, &old_f.filename)?;
                     if p.exists() {
                         files_to_delete.push((p, old_f.total_size));
                     }
@@ -1095,8 +1193,7 @@ async fn execute_live_patch(
         for (file_idx, task) in file_tasks.iter().enumerate() {
             let new_f = task.new_f;
             let plan = &task.plan;
-            let target_path =
-                install_root.join(new_f.filename.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let target_path = safe_join_relative(&install_root, &new_f.filename)?;
             let file_work = plan
                 .report
                 .shift_bytes
@@ -1274,7 +1371,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_release_url;
+    use super::{clear_patch_cache_in_dir, safe_join_relative, validate_release_url};
+    use std::path::Path;
+    use tempfile::tempdir;
 
     #[test]
     fn release_url_validation_allows_only_patchforge_github_https() {
@@ -1296,5 +1395,35 @@ mod tests {
         )
         .is_err());
         assert!(validate_release_url("https://evil.example.com/setup.exe").is_err());
+    }
+
+    #[test]
+    fn safe_join_relative_blocks_traversal_and_drive_prefixes() {
+        let root = Path::new(r"C:\Games\ARK");
+        assert!(safe_join_relative(root, "ShooterGame/Content/Paks/pak0.ucas").is_ok());
+        assert!(safe_join_relative(root, "../Steam/steam.exe").is_err());
+        assert!(safe_join_relative(root, r"ShooterGame\..\..\Windows\win.ini").is_err());
+        assert!(safe_join_relative(root, "/etc/passwd").is_err());
+        assert!(safe_join_relative(root, r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(safe_join_relative(root, "").is_err());
+    }
+
+    #[test]
+    fn clear_patch_cache_only_removes_app_dirs() {
+        let dir = tempdir().unwrap();
+        let app_dir = dir.path().join("app_2399830");
+        let user_dir = dir.path().join("UserImportantFiles");
+        let user_file = dir.path().join("notes.txt");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(app_dir.join("c.chunk"), b"123456").unwrap();
+        std::fs::write(user_dir.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(&user_file, b"keep").unwrap();
+
+        let freed = clear_patch_cache_in_dir(dir.path()).unwrap();
+        assert_eq!(freed, 6);
+        assert!(!app_dir.exists());
+        assert!(user_dir.join("keep.txt").exists());
+        assert!(user_file.exists());
     }
 }

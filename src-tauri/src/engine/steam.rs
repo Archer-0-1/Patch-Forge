@@ -85,6 +85,40 @@ pub fn find_running_game_processes(install_dir: &Path) -> Vec<String> {
     list
 }
 
+/// Returns the longest-matching mounted volume key for `path`, if detectable.
+pub fn mount_point_key_for_path(path: &Path) -> Option<String> {
+    let probe = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.ancestors()
+            .find(|a| a.exists())
+            .map(|a| a.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf())
+    };
+    let target_key = normalize_path_key(&probe);
+    let disks = Disks::new_with_refreshed_list();
+    let mut best_len = 0usize;
+    let mut best_key: Option<String> = None;
+
+    for disk in disks.list() {
+        let mount_key = normalize_path_key(disk.mount_point());
+        if !mount_key.is_empty() && target_key.starts_with(&mount_key) && mount_key.len() >= best_len
+        {
+            best_len = mount_key.len();
+            best_key = Some(mount_key);
+        }
+    }
+    best_key
+}
+
+/// Returns true when both paths reside on the same disk volume.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    match (mount_point_key_for_path(a), mount_point_key_for_path(b)) {
+        (Some(ma), Some(mb)) => ma == mb,
+        _ => false,
+    }
+}
+
 /// Queries available free bytes on the volume containing `path`.
 pub fn free_space_for_path(path: &Path) -> u64 {
     let probe = if path.exists() {
@@ -109,6 +143,24 @@ pub fn free_space_for_path(path: &Path) -> u64 {
         }
     }
     best_free
+}
+
+/// Fails with an actionable message if `appmanifest_<appid>.acf` is marked Read-Only.
+pub fn check_acf_writable(acf_path: &Path) -> Result<()> {
+    if !acf_path.exists() {
+        anyhow::bail!(
+            "Steam manifest {:?} was not found. Click Refresh to rescan your Steam libraries.",
+            acf_path
+        );
+    }
+    let meta = fs::metadata(acf_path)?;
+    if meta.permissions().readonly() {
+        anyhow::bail!(
+            "Steam manifest {:?} is marked Read-Only. Right-click it -> Properties -> uncheck Read-only so PatchForge can update Steam after patching.",
+            acf_path
+        );
+    }
+    Ok(())
 }
 
 /// Locates the root Steam installation directory across registry keys and standard drive paths.
@@ -531,6 +583,7 @@ fn rewrite_acf(
     if is_steam_running() {
         anyhow::bail!("Close Steam completely (System Tray -> Exit Steam) first.");
     }
+    check_acf_writable(acf_path)?;
 
     let backup = acf_path.with_extension("acf.patchforge.bak");
     fs::copy(acf_path, &backup)?;
@@ -787,5 +840,24 @@ mod tests {
             assert!(!updated_text.contains("StagedDepots"));
             assert!(updated_text.contains("\"StagingFolder\"\t\t\"2\""));
         }
+    }
+
+    #[test]
+    fn check_acf_writable_flags_readonly_manifest() {
+        let dir = tempdir().unwrap();
+        let acf = dir.path().join("appmanifest_2399830.acf");
+        fs::write(&acf, "test").unwrap();
+        assert!(check_acf_writable(&acf).is_ok());
+
+        let mut perms = fs::metadata(&acf).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&acf, perms).unwrap();
+
+        let err = check_acf_writable(&acf).unwrap_err().to_string();
+        assert!(err.contains("Read-Only"));
+
+        let mut reset = fs::metadata(&acf).unwrap().permissions();
+        reset.set_readonly(false);
+        fs::set_permissions(&acf, reset).unwrap();
     }
 }
