@@ -1,6 +1,6 @@
 [package]
 name = "patchforge"
-version = "1.0.0"
+version = "1.0.1"
 description = "Crash-safe, high-speed in-place Steam patcher for UE5 games"
 authors = ["PatchForge"]
 edition = "2021"
