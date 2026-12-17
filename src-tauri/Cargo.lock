@@ -2346,7 +2346,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "winreg 0.52.0",
 ]

@@ -1,12 +1,14 @@
-# PatchForge v1.0 — Crash-Safe In-Place Steam Patcher
+# PatchForge — Crash-Safe In-Place Steam Patcher
 
 **PatchForge** updates massive Unreal Engine 5 games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188 GB of temporary SSD space just to apply a 500 MB patch).
+
+![PatchForge Pre-Flight Dry Run](docs/screenshot-patcher.png)
 
 ---
 
 ## Why PatchForge?
 
-| Feature | Steam Updater | PatchForge v1.0 |
+| Feature | Steam Updater | PatchForge |
 |---|---|---|
 | Staging disk overhead for a 500 MB UE5 patch | ~180+ GB duplicate copy | **~550 MB** (diff + 32 MB WAL window) |
 | NVMe chunk move pattern | Uncoalesced per-chunk staging | **Extent coalescing** (adjacent shifts merged into sequential runs) |
@@ -16,7 +18,7 @@
 
 ---
 
-## Key Capabilities (v1.0)
+## Key Capabilities
 
 1. **Extent Coalescing & Topological Move Scheduler:** Groups thousands of 1 MB Steam manifest chunks with matching displacement into contiguous sequential I/O extents and breaks dependency cycles in RAM.
 2. **Double-Buffered Crash-Safe WAL (`PFORGE02`):** Alternates active 32 MB redo windows across `.wal.win.0` / `.wal.win.1` with SHA-1 verification and build-fingerprint guards so interrupted patches resume cleanly without corrupting files.
@@ -48,7 +50,7 @@
 ```powershell
 .\scripts\build-release.ps1
 ```
-This publishes the self-contained `SteamSidecar`, runs `cargo test`, builds the Vite frontend, and bundles `src-tauri/target/release/bundle/nsis/PatchForge_1.0.0_x64-setup.exe`.
+This publishes the self-contained `SteamSidecar`, runs `cargo test`, builds the Vite frontend, and bundles `src-tauri/target/release/bundle/nsis/PatchForge_<version>_x64-setup.exe`.
 
 ### Manual Steps
 ```powershell
