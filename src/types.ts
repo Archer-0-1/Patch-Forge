@@ -12,6 +12,8 @@ export interface InstalledGame {
   state_flags: number;
   branch: string;
   drive_free_bytes: number;
+  disabled_dlcs?: number[];
+  depot_dlc_app_ids?: Record<string, number>;
 }
 
 export interface SteamDiscoveryResult {
@@ -21,7 +23,7 @@ export interface SteamDiscoveryResult {
 }
 
 export type BlockState = "unchanged" | "shifted" | "downloaded";
-export type FileChangeKind = "modified" | "added" | "deleted" | "truncated";
+export type FileChangeKind = "modified" | "added" | "deleted" | "truncated" | "repair";
 
 export interface FileDryRunReport {
   filename: string;
@@ -111,6 +113,11 @@ export interface LogEntry {
   time: string;
   level: "info" | "success" | "warn" | "error";
   message: string;
+}
+
+export interface DiagnosticExportResult {
+  path: string;
+  preview: string;
 }
 
 export interface UpdateCheckResult {

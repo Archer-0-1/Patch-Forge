@@ -72,6 +72,7 @@ pub enum FileChangeKind {
     Added,
     Deleted,
     Truncated,
+    Repair,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

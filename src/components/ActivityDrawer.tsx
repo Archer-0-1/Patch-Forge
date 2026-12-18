@@ -1,9 +1,11 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronUp, Copy, Check, Terminal, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, Check, FileDown, Terminal, Trash2 } from "lucide-react";
 import type { LogEntry } from "../types";
 
 interface ActivityDrawerProps {
   entries: LogEntry[];
+  exporting?: boolean;
+  onExportDiagnostics: () => void;
   onClear: () => void;
 }
 
@@ -14,7 +16,12 @@ const LEVEL_COLOR: Record<LogEntry["level"], string> = {
   error: "text-rose-300",
 };
 
-export function ActivityDrawer({ entries, onClear }: ActivityDrawerProps) {
+export function ActivityDrawer({
+  entries,
+  exporting,
+  onExportDiagnostics,
+  onClear,
+}: ActivityDrawerProps) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -55,26 +62,39 @@ export function ActivityDrawer({ entries, onClear }: ActivityDrawerProps) {
           )}
         </button>
 
-        {expanded && (
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-300"
-            >
-              {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-              {copied ? "Copied" : "Copy"}
-            </button>
-            <button
-              type="button"
-              onClick={onClear}
-              className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-400 hover:text-zinc-200"
-            >
-              <Trash2 className="w-3 h-3" />
-              Clear
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={onExportDiagnostics}
+            title="Save a redacted diagnostic report (.txt) locally to share on GitHub or Reddit"
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-800 text-[11px] text-cyan-300"
+          >
+            <FileDown className="w-3 h-3" />
+            {exporting ? "Saving..." : "Save Debug Log"}
+          </button>
+
+          {expanded && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-300"
+              >
+                {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+              <button
+                type="button"
+                onClick={onClear}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-400 hover:text-zinc-200"
+              >
+                <Trash2 className="w-3 h-3" />
+                Clear
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {expanded && (

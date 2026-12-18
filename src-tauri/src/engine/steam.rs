@@ -22,6 +22,10 @@ pub struct InstalledGame {
     pub state_flags: u32,
     pub branch: String,
     pub drive_free_bytes: u64,
+    #[serde(default)]
+    pub disabled_dlcs: Vec<u32>,
+    #[serde(default)]
+    pub depot_dlc_app_ids: HashMap<u32, u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +354,8 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
     let mut state_flags = 4u32;
     let mut branch = "public".to_string();
     let mut installed_depots = HashMap::new();
+    let mut depot_dlc_app_ids = HashMap::new();
+    let mut disabled_dlc_set = HashSet::new();
 
     let mut in_installed_depots = false;
     let mut in_user_config = false;
@@ -383,7 +389,7 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
             depots_depth = brace_depth + 1;
             continue;
         }
-        if trimmed == "\"UserConfig\"" && brace_depth == 1 {
+        if (trimmed == "\"UserConfig\"" || trimmed == "\"MountedConfig\"") && brace_depth == 1 {
             in_user_config = true;
             user_cfg_depth = brace_depth + 1;
             continue;
@@ -398,6 +404,10 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
                 if let Some((k, v)) = parse_kv_line(trimmed) {
                     if k == "manifest" {
                         installed_depots.insert(depot_id, v.to_string());
+                    } else if k.eq_ignore_ascii_case("dlcappid") {
+                        if let Ok(dlc_id) = v.trim().parse::<u32>() {
+                            depot_dlc_app_ids.insert(depot_id, dlc_id);
+                        }
                     }
                 }
             }
@@ -408,6 +418,12 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
             if let Some((k, v)) = parse_kv_line(trimmed) {
                 if k.eq_ignore_ascii_case("betakey") && !v.trim().is_empty() {
                     branch = v.trim().to_string();
+                } else if k.eq_ignore_ascii_case("DisabledDLC") {
+                    for part in v.split(',') {
+                        if let Ok(dlc_id) = part.trim().parse::<u32>() {
+                            disabled_dlc_set.insert(dlc_id);
+                        }
+                    }
                 }
             }
             continue;
@@ -435,6 +451,8 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
 
     let has_pending_wal = check_dir_for_wal(&full_install_path);
     let drive_free_bytes = free_space_for_path(&full_install_path);
+    let mut disabled_dlcs: Vec<u32> = disabled_dlc_set.into_iter().collect();
+    disabled_dlcs.sort_unstable();
 
     Ok(InstalledGame {
         app_id,
@@ -450,6 +468,8 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
         state_flags,
         branch,
         drive_free_bytes,
+        disabled_dlcs,
+        depot_dlc_app_ids,
     })
 }
 
@@ -502,7 +522,8 @@ pub fn set_active_wal_flag(install_dir: &Path, active: bool) {
     }
 }
 
-fn scan_dir_for_wal_bounded(root: &Path, max_depth: usize, max_entries: usize) -> bool {
+pub fn find_wal_files_bounded(root: &Path, max_depth: usize, max_entries: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
 
@@ -513,19 +534,24 @@ fn scan_dir_for_wal_bounded(root: &Path, max_depth: usize, max_entries: usize) -
         for entry in entries.flatten() {
             visited += 1;
             if visited > max_entries {
-                return false;
+                return found;
             }
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".patchforge.wal") {
-                return true;
+                found.push(p);
+                continue;
             }
             if depth < max_depth && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 stack.push((p, depth + 1));
             }
         }
     }
-    false
+    found
+}
+
+fn scan_dir_for_wal_bounded(root: &Path, max_depth: usize, max_entries: usize) -> bool {
+    !find_wal_files_bounded(root, max_depth, max_entries).is_empty()
 }
 
 fn check_dir_for_wal(install_dir: &Path) -> bool {
@@ -859,5 +885,42 @@ mod tests {
         let mut reset = fs::metadata(&acf).unwrap().permissions();
         reset.set_readonly(false);
         fs::set_permissions(&acf, reset).unwrap();
+    }
+
+    #[test]
+    fn parses_disabled_dlcs_and_depot_dlc_app_ids() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path();
+        let steamapps = lib.join("steamapps");
+        fs::create_dir_all(&steamapps).unwrap();
+        let acf_path = steamapps.join("appmanifest_2399830.acf");
+        let acf = r#""AppState"
+{
+	"appid"		"2399830"
+	"name"		"ARK: Survival Ascended"
+	"installdir"		"ARK Survival Ascended"
+	"buildid"		"27347080"
+	"InstalledDepots"
+	{
+		"2399831"
+		{
+			"manifest"		"111"
+		}
+		"3349320"
+		{
+			"manifest"		"222"
+			"dlcappid"		"3349320"
+		}
+	}
+	"UserConfig"
+	{
+		"language"		"english"
+		"DisabledDLC"		"2849450, 3349320"
+	}
+}"#;
+        fs::write(&acf_path, acf).unwrap();
+        let parsed = parse_appmanifest(&acf_path, lib).unwrap();
+        assert_eq!(parsed.depot_dlc_app_ids.get(&3349320), Some(&3349320));
+        assert_eq!(parsed.disabled_dlcs, vec![2849450, 3349320]);
     }
 }

@@ -24,6 +24,10 @@ const STATUS_BADGE: Record<FileChangeKind, { label: string; cls: string }> = {
     label: "Trimmed",
     cls: "bg-amber-500/12 text-amber-300 border-amber-500/30",
   },
+  repair: {
+    label: "Missing · Repair DL",
+    cls: "bg-amber-500/15 text-amber-200 border-amber-500/40",
+  },
 };
 
 export function DryRunPanel({ report }: DryRunPanelProps) {
@@ -38,14 +42,32 @@ export function DryRunPanel({ report }: DryRunPanelProps) {
 
   const visibleFiles = showAllFiles ? filteredFiles : filteredFiles.slice(0, 8);
 
+  const warningBlock =
+    report.warnings.length > 0 ? (
+      <div className="space-y-2">
+        {report.warnings.map((w, idx) => (
+          <div
+            key={idx}
+            className="px-3.5 py-2.5 rounded-xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-200"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{w}</span>
+          </div>
+        ))}
+      </div>
+    ) : null;
+
   if (report.files.length === 0) {
     return (
-      <div className="p-4 rounded-xl bg-emerald-500/8 border border-emerald-500/30 flex items-center gap-3 text-sm text-emerald-200">
-        <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-        <div>
-          <div className="font-semibold">Already Up to Date (Build {report.new_build_id})</div>
-          <div className="text-xs text-emerald-300/80">
-            All installed depot manifests match Steam&apos;s latest build.
+      <div className="space-y-3">
+        {warningBlock}
+        <div className="p-4 rounded-xl bg-emerald-500/8 border border-emerald-500/30 flex items-center gap-3 text-sm text-emerald-200">
+          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+          <div>
+            <div className="font-semibold">Already Up to Date (Build {report.new_build_id})</div>
+            <div className="text-xs text-emerald-300/80">
+              All active depot manifests match Steam&apos;s latest build.
+            </div>
           </div>
         </div>
       </div>
@@ -62,19 +84,7 @@ export function DryRunPanel({ report }: DryRunPanelProps) {
 
   return (
     <div className="space-y-4">
-      {report.warnings.length > 0 && (
-        <div className="space-y-2">
-          {report.warnings.map((w, idx) => (
-            <div
-              key={idx}
-              className="px-3.5 py-2.5 rounded-xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-200"
-            >
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>{w}</span>
-            </div>
-          ))}
-        </div>
-      )}
+      {warningBlock}
 
       {/* Signature Disk Savings Comparison Bar */}
       <div className="p-4 rounded-xl bg-zinc-950/90 border border-zinc-800 space-y-3">

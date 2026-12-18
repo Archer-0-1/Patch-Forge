@@ -5,23 +5,24 @@ use engine::executor::{
     verify_file_precondition, ExecutionConfig, FilePrecheck,
 };
 use engine::manifest::{
-    DepotDiffInput, FileChangeKind, FileDryRunReport, PatchDryRunReport,
+    DepotDiffInput, FileChangeKind, FileDryRunReport, FileManifestEntry, PatchDryRunReport,
 };
-use engine::planner::build_file_plan;
+use engine::planner::{build_file_plan, FilePatchPlan};
 use engine::steam::{
     check_acf_writable, discover_installed_games_with_extra, find_running_game_processes,
-    free_space_for_path, is_steam_running, same_volume, set_active_wal_flag,
-    update_appmanifest_acf, InstalledGame, SteamDiscoveryResult,
+    find_wal_files_bounded, free_space_for_path, is_steam_running, same_volume,
+    set_active_wal_flag, update_appmanifest_acf, InstalledGame, SteamDiscoveryResult,
 };
 use engine::synthetic_test::{run_synthetic_crash_benchmark, SyntheticTestResult};
+use engine::wal::PatchWal;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 
@@ -33,6 +34,112 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static IS_PATCHING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_LOGIN_PID: Mutex<Option<u32>> = Mutex::new(None);
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn format_utc_now() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    if m <= 2 {
+        y += 1;
+    }
+
+    (
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z", y, m, d, hour, min, sec),
+        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, hour, min, sec),
+    )
+}
+
+fn runtime_log_path() -> PathBuf {
+    app_data_dir().join("patchforge.log")
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_h = haystack.to_ascii_lowercase();
+    let lower_n = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while let Some(pos) = lower_h[i..].find(&lower_n) {
+        let abs = i + pos;
+        out.push_str(&haystack[i..abs]);
+        out.push_str(replacement);
+        i = abs + needle.len();
+    }
+    out.push_str(&haystack[i..]);
+    out
+}
+
+pub fn sanitize_diagnostic_text(text: &str, steam_account: Option<&str>) -> String {
+    let mut out = text.to_string();
+    if let Ok(user) = std::env::var("USERNAME") {
+        let trimmed = user.trim();
+        if trimmed.len() >= 2 {
+            out = replace_case_insensitive(&out, &format!(r"\Users\{}\", trimmed), r"\Users\<USER>\");
+            out = replace_case_insensitive(&out, &format!("/Users/{}/", trimmed), "/Users/<USER>/");
+        }
+    }
+    if let Some(acc) = steam_account {
+        let trimmed = acc.trim();
+        if trimmed.len() >= 2 {
+            out = replace_case_insensitive(&out, trimmed, "<STEAM_USER>");
+        }
+    }
+    // Redact SteamID64 LastOwner lines from appmanifest_*.acf
+    let mut cleaned_lines = Vec::new();
+    for line in out.lines() {
+        if line.contains("\"LastOwner\"") {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            cleaned_lines.push(format!("{}\"LastOwner\"\t\t\"<REDACTED>\"", indent));
+        } else {
+            cleaned_lines.push(line.to_string());
+        }
+    }
+    if out.ends_with('\n') {
+        cleaned_lines.join("\n") + "\n"
+    } else {
+        cleaned_lines.join("\n")
+    }
+}
+
+fn append_runtime_log(level: &str, msg: &str) {
+    let Ok(_guard) = LOG_LOCK.lock() else {
+        return;
+    };
+    let path = runtime_log_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let bak = path.with_extension("log.1");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::rename(&path, &bak);
+        }
+    }
+    let (ts, _) = format_utc_now();
+    let acc = get_saved_steam_account();
+    let clean = sanitize_diagnostic_text(msg, acc.as_deref()).replace(['\r', '\n'], " ");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] [{}] {}", ts, level, clean);
+    }
+}
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -332,23 +439,28 @@ where
     }
 
     if let Some(err) = sidecar_err {
+        append_runtime_log("ERROR", &format!("Sidecar error: {}", err));
         return Err(err);
     }
 
     if !status.success() {
-        return Err(format_sidecar_failure(
+        let msg = format_sidecar_failure(
             "SteamSidecar exited with an error",
             status.code(),
             &stderr_text,
-        ));
+        );
+        append_runtime_log("ERROR", &msg);
+        return Err(msg);
     }
 
     if terminal_payload.is_none() {
-        return Err(format_sidecar_failure(
+        let msg = format_sidecar_failure(
             &format!("SteamSidecar exited without '{}' confirmation", expected_terminal_event),
             status.code(),
             &stderr_text,
-        ));
+        );
+        append_runtime_log("ERROR", &msg);
+        return Err(msg);
     }
 
     Ok(terminal_payload)
@@ -676,20 +788,83 @@ async fn fetch_update_dry_run(
         let install_root = Path::new(&game.full_install_path);
         let mut report = build_dry_run_report(
             game.app_id,
-            game.build_id,
+            game.build_id.clone(),
             bundle.new_build_id,
             &bundle.diffs,
             ram_budget_mb,
             install_root,
             &work_dir,
+            &game.disabled_dlcs,
+            &game.depot_dlc_app_ids,
         )?;
         if let Err(e) = check_acf_writable(Path::new(&game.acf_path)) {
             report.warnings.push(e.to_string());
         }
+        append_runtime_log(
+            "INFO",
+            &format!(
+                "DryRun app={} {}->{} files={} dl={}B shift={}B warnings={}",
+                game.app_id,
+                game.build_id,
+                report.new_build_id,
+                report.files.len(),
+                report.total_download_compressed,
+                report.total_shift_bytes,
+                report.warnings.len()
+            ),
+        );
         Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn is_disabled_absent_depot(
+    app_id: u32,
+    diff: &DepotDiffInput,
+    install_root: &Path,
+    disabled_dlcs: &[u32],
+    depot_dlc_app_ids: &HashMap<u32, u32>,
+) -> Option<u32> {
+    if disabled_dlcs.is_empty() {
+        return None;
+    }
+    let dlc_app_id = depot_dlc_app_ids
+        .get(&diff.depot_id)
+        .copied()
+        .or(diff.key_app_id)
+        .filter(|&id| id != 0 && id != app_id)?;
+    if !disabled_dlcs.contains(&dlc_app_id) {
+        return None;
+    }
+    let any_file_present = diff
+        .new_manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_directory())
+        .any(|f| {
+            safe_join_relative(install_root, &f.filename)
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        });
+    if any_file_present {
+        None
+    } else {
+        Some(dlc_app_id)
+    }
+}
+
+fn resolve_effective_old_file<'a>(
+    install_root: &Path,
+    filename: &str,
+    old_f: Option<&'a FileManifestEntry>,
+) -> Result<(Option<&'a FileManifestEntry>, bool), String> {
+    let target_path = safe_join_relative(install_root, filename)?;
+    if old_f.is_some() && !target_path.exists() && !PatchWal::wal_path_for(&target_path).exists() {
+        Ok((None, true))
+    } else {
+        Ok((old_f, false))
+    }
 }
 
 fn build_dry_run_report(
@@ -700,10 +875,13 @@ fn build_dry_run_report(
     ram_budget_mb: u64,
     install_root: &Path,
     cache_dir: &Path,
+    disabled_dlcs: &[u32],
+    depot_dlc_app_ids: &HashMap<u32, u32>,
 ) -> Result<PatchDryRunReport, String> {
     let ram_budget = ram_budget_mb * 1024 * 1024;
     let mut file_reports: Vec<FileDryRunReport> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut missing_repaired_files: Vec<String> = Vec::new();
 
     let mut total_dl_c = 0u64;
     let mut total_dl_u = 0u64;
@@ -718,7 +896,20 @@ fn build_dry_run_report(
     let mut modified_file_count = 0usize;
     let mut net_delta: i128 = 0;
 
-    for diff in diffs {
+    let mut sorted_diffs: Vec<&DepotDiffInput> = diffs.iter().collect();
+    sorted_diffs.sort_by_key(|d| d.depot_id);
+
+    for diff in sorted_diffs {
+        if let Some(dlc_id) =
+            is_disabled_absent_depot(app_id, diff, install_root, disabled_dlcs, depot_dlc_app_ids)
+        {
+            warnings.push(format!(
+                "Depot {} (DLC {}) is disabled in Steam and not present on disk — skipped.",
+                diff.depot_id, dlc_id
+            ));
+            continue;
+        }
+
         if diff.old_manifest_missing {
             warnings.push(format!(
                 "Depot {}: previous build manifest was unavailable from Steam CDN — changed files in this depot will download directly instead of shifting old chunks.",
@@ -743,13 +934,26 @@ fn build_dry_run_report(
             if new_f.is_directory() {
                 continue;
             }
-            let old_f = old_map.get(new_f.filename.as_str()).copied();
-            let old_sz = old_f.map(|f| f.total_size).unwrap_or(0) as i128;
+            let raw_old_f = old_map.get(new_f.filename.as_str()).copied();
+            let (effective_old_f, was_missing_on_disk) =
+                resolve_effective_old_file(install_root, &new_f.filename, raw_old_f)?;
+            if was_missing_on_disk {
+                missing_repaired_files.push(new_f.filename.clone());
+            }
+
+            let old_sz = if was_missing_on_disk {
+                0
+            } else {
+                effective_old_f.map(|f| f.total_size).unwrap_or(0) as i128
+            };
             let file_delta = (new_f.total_size as i128) - old_sz;
 
-            let plan = build_file_plan(old_f, new_f, ram_budget, 120);
+            let mut plan = build_file_plan(effective_old_f, new_f, ram_budget, 120);
+            if was_missing_on_disk {
+                plan.report.status = FileChangeKind::Repair;
+            }
             let r = &plan.report;
-            let changed = old_f.is_none()
+            let changed = effective_old_f.is_none()
                 || r.download_bytes_uncompressed > 0
                 || r.shift_bytes > 0
                 || file_delta != 0;
@@ -757,7 +961,7 @@ fn build_dry_run_report(
             if changed {
                 net_delta += file_delta;
                 match r.status {
-                    FileChangeKind::Added => added_file_count += 1,
+                    FileChangeKind::Added | FileChangeKind::Repair => added_file_count += 1,
                     FileChangeKind::Modified | FileChangeKind::Truncated => {
                         modified_file_count += 1
                     }
@@ -779,8 +983,13 @@ fn build_dry_run_report(
                 if old_f.is_directory() || new_names.contains(old_f.filename.as_str()) {
                     continue;
                 }
+                let exists_on_disk = safe_join_relative(install_root, &old_f.filename)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
                 deleted_file_count += 1;
-                net_delta -= old_f.total_size as i128;
+                if exists_on_disk {
+                    net_delta -= old_f.total_size as i128;
+                }
                 file_reports.push(FileDryRunReport {
                     filename: old_f.filename.clone(),
                     status: FileChangeKind::Deleted,
@@ -798,6 +1007,21 @@ fn build_dry_run_report(
                     block_map: vec![],
                 });
             }
+        }
+    }
+
+    if !missing_repaired_files.is_empty() {
+        if missing_repaired_files.len() == 1 {
+            warnings.push(format!(
+                "Existing file missing on disk ({}) — PatchForge will download a clean copy from Steam CDN instead of shifting in-place.",
+                missing_repaired_files[0]
+            ));
+        } else {
+            warnings.push(format!(
+                "{} existing files missing on disk (first: {}) — PatchForge will download clean copies from Steam CDN instead of shifting in-place.",
+                missing_repaired_files.len(),
+                missing_repaired_files[0]
+            ));
         }
     }
 
@@ -930,30 +1154,184 @@ async fn execute_live_patch(
             simulate_crash_after_op: None,
         };
 
+        let mut sorted_diffs: Vec<&DepotDiffInput> = bundle.diffs.iter().collect();
+        sorted_diffs.sort_by_key(|d| d.depot_id);
+
         let branch = if game.branch.trim().is_empty() {
             "public".to_string()
         } else {
             game.branch.clone()
         };
 
-        // Pre-compute dry run checks (disk space & file counts)
-        let dry_summary = build_dry_run_report(
-            game.app_id,
-            game.build_id.clone(),
-            bundle.new_build_id.clone(),
-            &bundle.diffs,
-            ram_budget_mb,
-            &install_root,
-            &work_dir,
-        )?;
+        struct PendingFileTask<'a> {
+            depot_id: u32,
+            key_app_id: u32,
+            manifest_id: &'a str,
+            target_path: PathBuf,
+            new_f: &'a FileManifestEntry,
+            plan: FilePatchPlan,
+        }
 
-        let max_disk_spill = dry_summary
-            .files
-            .iter()
-            .map(|f| f.disk_spill_bytes)
-            .max()
-            .unwrap_or(0);
-        let growth = dry_summary.net_size_delta_bytes.max(0) as u64;
+        let mut file_tasks: Vec<PendingFileTask> = Vec::new();
+        let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+        let mut files_to_delete: Vec<(PathBuf, u64)> = Vec::new();
+        let mut updated_depots: HashMap<u32, (String, u64)> = HashMap::new();
+        for (k, v) in &game.installed_depots {
+            updated_depots.insert(*k, (v.clone(), 0));
+        }
+        let mut size_delta: i128 = 0;
+        let mut already_up_to_date_count = 0usize;
+
+        let _ = app.emit("patch-status", "Checking game files before downloading...");
+
+        for diff in &sorted_diffs {
+            if let Some(dlc_id) = is_disabled_absent_depot(
+                game.app_id,
+                diff,
+                &install_root,
+                &game.disabled_dlcs,
+                &game.depot_dlc_app_ids,
+            ) {
+                append_runtime_log(
+                    "INFO",
+                    &format!(
+                        "Skipping disabled absent DLC depot {} (dlcappid={})",
+                        diff.depot_id, dlc_id
+                    ),
+                );
+                continue;
+            }
+
+            let depot_total_size: u64 = diff
+                .new_manifest
+                .files
+                .iter()
+                .filter(|f| !f.is_directory())
+                .map(|f| f.total_size)
+                .sum();
+            updated_depots.insert(
+                diff.depot_id,
+                (diff.new_manifest.manifest_id.clone(), depot_total_size),
+            );
+
+            let old_map: HashMap<&str, _> = diff
+                .old_manifest
+                .as_ref()
+                .map(|m| m.files.iter().map(|f| (f.filename.as_str(), f)).collect())
+                .unwrap_or_default();
+
+            let new_names: HashSet<&str> = diff
+                .new_manifest
+                .files
+                .iter()
+                .map(|f| f.filename.as_str())
+                .collect();
+
+            for new_f in &diff.new_manifest.files {
+                if new_f.is_directory() {
+                    dirs_to_create.push(safe_join_relative(&install_root, &new_f.filename)?);
+                    continue;
+                }
+                if new_f.is_symlink() {
+                    continue;
+                }
+                let target_path = safe_join_relative(&install_root, &new_f.filename)?;
+                let raw_old_f = old_map.get(new_f.filename.as_str()).copied();
+                let old_sz = raw_old_f.map(|f| f.total_size).unwrap_or(0) as i128;
+                size_delta += (new_f.total_size as i128) - old_sz;
+
+                let (effective_old_f, was_missing) =
+                    resolve_effective_old_file(&install_root, &new_f.filename, raw_old_f)?;
+                if was_missing {
+                    append_runtime_log(
+                        "WARN",
+                        &format!(
+                            "Source file missing on disk ({}); switching to clean CDN download.",
+                            new_f.filename
+                        ),
+                    );
+                }
+
+                let plan = build_file_plan(effective_old_f, new_f, config.ram_budget_bytes, 30);
+                let needs_work = effective_old_f.is_none()
+                    || !plan.ops.is_empty()
+                    || !plan.downloads.is_empty()
+                    || plan.old_size != plan.new_size;
+
+                if !needs_work {
+                    continue;
+                }
+
+                let needs_existing_file =
+                    !plan.ops.is_empty() || plan.report.unchanged_bytes > 0;
+                match verify_file_precondition(
+                    &target_path,
+                    effective_old_f,
+                    new_f,
+                    needs_existing_file,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    FilePrecheck::AlreadyUpToDate => {
+                        already_up_to_date_count += 1;
+                    }
+                    FilePrecheck::MismatchedSource(reason) => {
+                        append_runtime_log("ERROR", &format!("Precheck aborted: {}", reason));
+                        return Err(reason);
+                    }
+                    FilePrecheck::ReadyToPatch => {
+                        file_tasks.push(PendingFileTask {
+                            depot_id: diff.depot_id,
+                            key_app_id: diff.key_app_id.unwrap_or(game.app_id),
+                            manifest_id: &diff.new_manifest.manifest_id,
+                            target_path,
+                            new_f,
+                            plan,
+                        });
+                    }
+                }
+            }
+
+            if let Some(old_m) = &diff.old_manifest {
+                for old_f in &old_m.files {
+                    if old_f.is_directory() || new_names.contains(old_f.filename.as_str()) {
+                        continue;
+                    }
+                    let p = safe_join_relative(&install_root, &old_f.filename)?;
+                    if p.exists() {
+                        files_to_delete.push((p, old_f.total_size));
+                    }
+                    size_delta -= old_f.total_size as i128;
+                }
+            }
+        }
+
+        if already_up_to_date_count > 0 {
+            append_runtime_log(
+                "INFO",
+                &format!(
+                    "Precheck skipped {} file(s) already matching target build.",
+                    already_up_to_date_count
+                ),
+            );
+        }
+
+        // Compute remaining download & disk-space requirements strictly from actionable tasks
+        let mut unique_dl_sizes: HashMap<String, u64> = HashMap::new();
+        let mut max_disk_spill = 0u64;
+        for t in &file_tasks {
+            max_disk_spill = max_disk_spill.max(t.plan.report.disk_spill_bytes);
+            for c in &t.plan.downloads {
+                unique_dl_sizes
+                    .entry(c.sha1.to_ascii_lowercase())
+                    .or_insert(c.uncompressed_len);
+            }
+        }
+        let total_dl_uncompressed: u64 = unique_dl_sizes.values().copied().sum();
+        let target_drive_free_bytes = free_space_for_path(&install_root);
+        let cache_drive_free_bytes = free_space_for_path(&work_dir);
+
+        let growth = size_delta.max(0) as u64;
         let wal_overhead = if fast_mode { 0 } else { 32 * 1024 * 1024u64 };
         let target_needed = wal_overhead
             .saturating_add(max_disk_spill)
@@ -961,44 +1339,48 @@ async fn execute_live_patch(
         let headroom = 64 * 1024 * 1024u64;
 
         if same_volume(&install_root, &work_dir) {
-            let combined_needed = dry_summary
-                .total_download_uncompressed
+            let combined_needed = total_dl_uncompressed
                 .saturating_add(target_needed)
                 .saturating_add(headroom);
-            if dry_summary.target_drive_free_bytes > 0
-                && dry_summary.target_drive_free_bytes < combined_needed
-            {
+            if target_drive_free_bytes > 0 && target_drive_free_bytes < combined_needed {
                 return Err(format!(
                     "Not enough free space on shared game + cache drive ({:.2} GB free, {:.2} GB required for diff chunks + WAL + growth).",
-                    dry_summary.target_drive_free_bytes as f64 / 1_073_741_824.0,
+                    target_drive_free_bytes as f64 / 1_073_741_824.0,
                     combined_needed as f64 / 1_073_741_824.0
                 ));
             }
         } else {
-            if dry_summary.cache_drive_free_bytes > 0
-                && dry_summary.cache_drive_free_bytes < dry_summary.total_download_uncompressed
-            {
+            if cache_drive_free_bytes > 0 && cache_drive_free_bytes < total_dl_uncompressed {
                 return Err(format!(
                     "Not enough free space in chunk cache ({}) — {:.2} GB free, {:.2} GB required.",
                     work_dir.display(),
-                    dry_summary.cache_drive_free_bytes as f64 / 1_073_741_824.0,
-                    dry_summary.total_download_uncompressed as f64 / 1_073_741_824.0
+                    cache_drive_free_bytes as f64 / 1_073_741_824.0,
+                    total_dl_uncompressed as f64 / 1_073_741_824.0
                 ));
             }
             let target_req = target_needed.saturating_add(headroom);
-            if dry_summary.target_drive_free_bytes > 0
-                && dry_summary.target_drive_free_bytes < target_req
-            {
+            if target_drive_free_bytes > 0 && target_drive_free_bytes < target_req {
                 return Err(format!(
                     "Not enough free space on game drive ({}) — {:.2} GB free, {:.2} GB required.",
                     install_root.display(),
-                    dry_summary.target_drive_free_bytes as f64 / 1_073_741_824.0,
+                    target_drive_free_bytes as f64 / 1_073_741_824.0,
                     target_req as f64 / 1_073_741_824.0
                 ));
             }
         }
 
         let cdn_threads = if fast_mode { "32" } else { "16" };
+        append_runtime_log(
+            "INFO",
+            &format!(
+                "Patch start app={} files={} skipped_uptodate={} fast={} dl={}B",
+                game.app_id,
+                file_tasks.len(),
+                already_up_to_date_count,
+                fast_mode,
+                total_dl_uncompressed
+            ),
+        );
 
         // Phase 1: Download only the changed chunks per depot
         let _ = app.emit(
@@ -1006,46 +1388,43 @@ async fn execute_live_patch(
             format!("Downloading diff chunks ({} CDN threads)...", cdn_threads),
         );
 
-        let mut total_dl_bytes = dry_summary.total_download_uncompressed;
-        if total_dl_bytes == 0 {
-            total_dl_bytes = 1;
-        }
+        let total_dl_bytes = total_dl_uncompressed.max(1);
         let mut completed_dl_before_depot = 0u64;
 
-        for diff in &bundle.diffs {
-            let old_map: HashMap<&str, _> = diff
-                .old_manifest
-                .as_ref()
-                .map(|m| m.files.iter().map(|f| (f.filename.as_str(), f)).collect())
-                .unwrap_or_default();
-
-            let mut needed_hashes: HashSet<String> = HashSet::new();
-            let mut depot_dl_bytes = 0u64;
-            for new_f in &diff.new_manifest.files {
-                if new_f.is_directory() || new_f.is_symlink() {
-                    continue;
-                }
-                let old_f = old_map.get(new_f.filename.as_str()).copied();
-                let plan = build_file_plan(old_f, new_f, config.ram_budget_bytes, 30);
-                for c in plan.downloads {
-                    if needed_hashes.insert(c.sha1.to_ascii_lowercase()) {
-                        depot_dl_bytes = depot_dl_bytes.saturating_add(c.uncompressed_len);
-                    }
+        let mut depot_order: Vec<u32> = Vec::new();
+        let mut depot_downloads: HashMap<u32, (u32, &str, HashSet<String>, u64)> = HashMap::new();
+        for task in &file_tasks {
+            if task.plan.downloads.is_empty() {
+                continue;
+            }
+            let entry = depot_downloads.entry(task.depot_id).or_insert_with(|| {
+                depot_order.push(task.depot_id);
+                (task.key_app_id, task.manifest_id, HashSet::new(), 0)
+            });
+            for c in &task.plan.downloads {
+                if entry.2.insert(c.sha1.to_ascii_lowercase()) {
+                    entry.3 = entry.3.saturating_add(c.uncompressed_len);
                 }
             }
+        }
 
-            if !needed_hashes.is_empty() {
-                let req_list_path = work_dir.join(format!("chunks_{}.json", diff.depot_id));
+        for depot_id in depot_order {
+            if let Some((key_app_id, manifest_id, needed_hashes, depot_dl_bytes)) =
+                depot_downloads.remove(&depot_id)
+            {
+                if needed_hashes.is_empty() {
+                    continue;
+                }
+                let req_list_path = work_dir.join(format!("chunks_{}.json", depot_id));
                 let hash_vec: Vec<String> = needed_hashes.into_iter().collect();
                 std::fs::write(&req_list_path, serde_json::to_string(&hash_vec).unwrap())
                     .map_err(|e| e.to_string())?;
 
-                let key_app_id = diff.key_app_id.unwrap_or(game.app_id);
                 let child = sidecar_command(&sidecar)
                     .arg("download-chunks")
                     .arg(game.app_id.to_string())
-                    .arg(diff.depot_id.to_string())
-                    .arg(&diff.new_manifest.manifest_id)
+                    .arg(depot_id.to_string())
+                    .arg(manifest_id)
                     .arg(&req_list_path)
                     .arg(&chunk_cache)
                     .arg(cdn_threads)
@@ -1080,6 +1459,10 @@ async fn execute_live_patch(
                             }),
                         );
                     }
+                })
+                .map_err(|e| {
+                    append_runtime_log("ERROR", &format!("Download depot {} failed: {}", depot_id, e));
+                    e
                 })?;
                 completed_dl_before_depot = completed_dl_before_depot.saturating_add(depot_dl_bytes);
             }
@@ -1088,90 +1471,13 @@ async fn execute_live_patch(
         // Re-check that user didn't open Steam or the game during download before mutating disk
         ensure_no_blocking_processes(&install_root, &game.name)?;
 
+        for dir_path in dirs_to_create {
+            let _ = std::fs::create_dir_all(dir_path);
+        }
+
         // Mark WAL index active while mutating files if WAL is enabled
         if !fast_mode {
             set_active_wal_flag(&install_root, true);
-        }
-
-        let mut updated_depots: HashMap<u32, (String, u64)> = HashMap::new();
-        for (k, v) in &game.installed_depots {
-            updated_depots.insert(*k, (v.clone(), 0));
-        }
-
-        // Count actionable files for clean overall progress
-        struct PendingFileTask<'a> {
-            new_f: &'a engine::manifest::FileManifestEntry,
-            old_f: Option<&'a engine::manifest::FileManifestEntry>,
-            plan: engine::planner::FilePatchPlan,
-        }
-        let mut file_tasks: Vec<PendingFileTask> = Vec::new();
-        let mut files_to_delete: Vec<(PathBuf, u64)> = Vec::new();
-        let mut size_delta: i128 = 0;
-
-        for diff in &bundle.diffs {
-            let depot_total_size: u64 = diff
-                .new_manifest
-                .files
-                .iter()
-                .filter(|f| !f.is_directory())
-                .map(|f| f.total_size)
-                .sum();
-            updated_depots.insert(
-                diff.depot_id,
-                (diff.new_manifest.manifest_id.clone(), depot_total_size),
-            );
-
-            let old_map: HashMap<&str, _> = diff
-                .old_manifest
-                .as_ref()
-                .map(|m| m.files.iter().map(|f| (f.filename.as_str(), f)).collect())
-                .unwrap_or_default();
-
-            let new_names: HashSet<&str> = diff
-                .new_manifest
-                .files
-                .iter()
-                .map(|f| f.filename.as_str())
-                .collect();
-
-            for new_f in &diff.new_manifest.files {
-                if new_f.is_directory() {
-                    let dir_path = safe_join_relative(&install_root, &new_f.filename)?;
-                    let _ = std::fs::create_dir_all(dir_path);
-                    continue;
-                }
-                if new_f.is_symlink() {
-                    continue;
-                }
-                let _ = safe_join_relative(&install_root, &new_f.filename)?;
-
-                let old_f = old_map.get(new_f.filename.as_str()).copied();
-                let old_sz = old_f.map(|f| f.total_size).unwrap_or(0) as i128;
-                size_delta += (new_f.total_size as i128) - old_sz;
-
-                let plan = build_file_plan(old_f, new_f, config.ram_budget_bytes, 30);
-                let needs_work = old_f.is_none()
-                    || !plan.ops.is_empty()
-                    || !plan.downloads.is_empty()
-                    || plan.old_size != plan.new_size;
-
-                if needs_work {
-                    file_tasks.push(PendingFileTask { new_f, old_f, plan });
-                }
-            }
-
-            if let Some(old_m) = &diff.old_manifest {
-                for old_f in &old_m.files {
-                    if old_f.is_directory() || new_names.contains(old_f.filename.as_str()) {
-                        continue;
-                    }
-                    let p = safe_join_relative(&install_root, &old_f.filename)?;
-                    if p.exists() {
-                        files_to_delete.push((p, old_f.total_size));
-                    }
-                    size_delta -= old_f.total_size as i128;
-                }
-            }
         }
 
         let total_files = file_tasks.len();
@@ -1193,34 +1499,12 @@ async fn execute_live_patch(
         for (file_idx, task) in file_tasks.iter().enumerate() {
             let new_f = task.new_f;
             let plan = &task.plan;
-            let target_path = safe_join_relative(&install_root, &new_f.filename)?;
+            let target_path = &task.target_path;
             let file_work = plan
                 .report
                 .shift_bytes
                 .saturating_add(plan.report.download_bytes_uncompressed)
                 .max(1);
-
-            match verify_file_precondition(
-                &target_path,
-                task.old_f,
-                new_f,
-                !plan.ops.is_empty(),
-            )
-            .map_err(|e| e.to_string())?
-            {
-                FilePrecheck::AlreadyUpToDate => {
-                    overall_shift_done = overall_shift_done.saturating_add(file_work);
-                    let _ = app.emit(
-                        "patch-status",
-                        format!("Already up to date ({}/{}): {}", file_idx + 1, total_files, new_f.filename),
-                    );
-                    continue;
-                }
-                FilePrecheck::MismatchedSource(reason) => {
-                    return Err(reason);
-                }
-                FilePrecheck::ReadyToPatch => {}
-            }
 
             let fname = new_f.filename.clone();
             let app_clone = app.clone();
@@ -1238,7 +1522,7 @@ async fn execute_live_patch(
 
             let base_overall = overall_shift_done;
             execute_file_plan(
-                &target_path,
+                target_path,
                 plan,
                 &new_f.sha1,
                 &config,
@@ -1266,7 +1550,10 @@ async fn execute_live_patch(
                     );
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                append_runtime_log("ERROR", &format!("Shift failed {}: {}", new_f.filename, e));
+                e.to_string()
+            })?;
 
             overall_shift_done = overall_shift_done.saturating_add(file_work);
 
@@ -1278,14 +1565,16 @@ async fn execute_live_patch(
                     select_fast_verify_offsets(plan, new_f)
                 };
                 let bad =
-                    verify_file_chunks_parallel(&target_path, new_f, verify_offsets.as_deref())
+                    verify_file_chunks_parallel(target_path, new_f, verify_offsets.as_deref())
                         .map_err(|e| e.to_string())?;
                 if !bad.is_empty() {
-                    return Err(format!(
+                    let err = format!(
                         "Verification failed for {}: {} bad chunks (run Steam Verify Integrity).",
                         new_f.filename,
                         bad.len()
-                    ));
+                    );
+                    append_runtime_log("ERROR", &err);
+                    return Err(err);
                 }
             }
         }
@@ -1311,15 +1600,209 @@ async fn execute_live_patch(
         let _ = std::fs::remove_dir_all(&chunk_cache);
         let _ = std::fs::remove_file(&plan_json_path);
 
-        Ok(format!(
+        let success_msg = format!(
             "Successfully patched {} to build {} in-place{}!",
             game.name,
             bundle.new_build_id,
             if fast_mode { " (Turbo Mode)" } else { "" }
-        ))
+        );
+        append_runtime_log("INFO", &success_msg);
+        Ok(success_msg)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticExportResult {
+    pub path: String,
+    pub preview: String,
+}
+
+fn build_diagnostic_report_text(
+    game: Option<&InstalledGame>,
+    activity_log: &[String],
+    last_error: Option<&str>,
+) -> String {
+    let settings = load_settings_internal();
+    let sys_info = get_system_info();
+    let discovery = list_installed_games();
+    let saved_account = get_saved_steam_account();
+    let (utc_ts, _) = format_utc_now();
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("======================================================================".into());
+    lines.push(format!("PatchForge v{} Diagnostic Report (Generated {})", sys_info.app_version, utc_ts));
+    lines.push("NOTE: Steam login tokens, passwords, SteamID64 LastOwner, and local usernames are redacted.".into());
+    lines.push("======================================================================".into());
+    lines.push(String::new());
+
+    lines.push("[System]".into());
+    lines.push(format!("OS / Arch        : {} / {}", std::env::consts::OS, std::env::consts::ARCH));
+    lines.push(format!("RAM / Threads    : {} MB / {}", sys_info.total_ram_mb, sys_info.logical_cpus));
+    lines.push(format!("RAM Pool Setting : {} MB (fast_mode={}, full_verify={})", settings.ram_budget_mb, settings.fast_mode, settings.full_verify));
+    lines.push(format!("Sidecar Ready    : {} ({})", sys_info.sidecar_found, sys_info.sidecar_path.as_deref().unwrap_or("none")));
+    lines.push(format!("Cache Directory  : {} ({:.2} GB free, {:.2} MB used)", sys_info.cache_dir, sys_info.cache_free_bytes as f64 / 1_073_741_824.0, sys_info.cache_used_bytes as f64 / 1_048_576.0));
+    lines.push(format!("Steam Running    : {}", is_steam_running()));
+    lines.push(format!("Steam Session    : {}", if saved_account.is_some() { "present" } else { "none" }));
+    lines.push(String::new());
+
+    lines.push(format!("[Steam Libraries ({})]", discovery.libraries.len()));
+    for lib in &discovery.libraries {
+        let free = free_space_for_path(Path::new(lib)) as f64 / 1_073_741_824.0;
+        lines.push(format!("- {} ({:.2} GB free)", lib, free));
+    }
+    lines.push(String::new());
+
+    if let Some(err) = last_error {
+        if !err.trim().is_empty() {
+            lines.push("[Last UI Error]".into());
+            lines.push(err.trim().to_string());
+            lines.push(String::new());
+        }
+    }
+
+    if let Some(g) = game {
+        lines.push("[Selected Game]".into());
+        lines.push(format!("AppID / Name     : {} / {}", g.app_id, g.name));
+        lines.push(format!("Install Path     : {}", g.full_install_path));
+        lines.push(format!("ACF Path         : {}", g.acf_path));
+        lines.push(format!("Build / State    : {} / StateFlags={} / Branch={}", g.build_id, g.state_flags, g.branch));
+        lines.push(format!("Pending WAL Flag : {}", g.has_pending_wal));
+        lines.push(format!("DisabledDLCs     : {:?}", g.disabled_dlcs));
+        lines.push(format!("InstalledDepots  : {:?}", g.installed_depots));
+        lines.push(format!("Depot DLC Map    : {:?}", g.depot_dlc_app_ids));
+        lines.push(String::new());
+
+        let install_root = Path::new(&g.full_install_path);
+        if install_root.exists() {
+            let wal_files = find_wal_files_bounded(install_root, 5, 2500);
+            lines.push(format!("[Pending WAL Files ({})]", wal_files.len()));
+            for w in wal_files.iter().take(20) {
+                lines.push(format!("- {}", w.display()));
+            }
+            lines.push(String::new());
+        }
+
+        if let Ok(acf_text) = std::fs::read_to_string(&g.acf_path) {
+            lines.push("[Sanitized appmanifest_*.acf]".into());
+            lines.push(acf_text);
+            lines.push(String::new());
+        }
+
+        let work_dir = work_dir_for(g.app_id, &settings);
+        let plan_path = work_dir.join("plan_bundle.json");
+        if let Ok(bundle_str) = std::fs::read_to_string(&plan_path) {
+            if let Ok(bundle) = serde_json::from_str::<PlanBundle>(&bundle_str) {
+                lines.push(format!(
+                    "[Last Plan Bundle: AppID={} NewBuild={} Depots={}]",
+                    bundle.app_id,
+                    bundle.new_build_id,
+                    bundle.diffs.len()
+                ));
+                for diff in &bundle.diffs {
+                    let old_count = diff.old_manifest.as_ref().map(|m| m.files.len()).unwrap_or(0);
+                    lines.push(format!(
+                        "- Depot {} (key_app_id={:?}, old_missing={}, old_files={}, new_files={}, new_manifest={})",
+                        diff.depot_id,
+                        diff.key_app_id,
+                        diff.old_manifest_missing,
+                        old_count,
+                        diff.new_manifest.files.len(),
+                        diff.new_manifest.manifest_id
+                    ));
+                    let old_map: HashMap<&str, u64> = diff
+                        .old_manifest
+                        .as_ref()
+                        .map(|m| m.files.iter().map(|f| (f.filename.as_str(), f.total_size)).collect())
+                        .unwrap_or_default();
+                    let mut anomaly_count = 0usize;
+                    for nf in &diff.new_manifest.files {
+                        if nf.is_directory() {
+                            continue;
+                        }
+                        if let Ok(p) = safe_join_relative(install_root, &nf.filename) {
+                            let old_sz = old_map.get(nf.filename.as_str()).copied();
+                            if !p.exists() && old_sz.is_some() {
+                                if anomaly_count < 40 {
+                                    lines.push(format!(
+                                        "    [MISSING_ON_DISK] {} (old_size={:?}, new_size={})",
+                                        nf.filename, old_sz, nf.total_size
+                                    ));
+                                }
+                                anomaly_count += 1;
+                            } else if let Ok(meta) = std::fs::metadata(&p) {
+                                let disk_sz = meta.len();
+                                if let Some(os) = old_sz {
+                                    if disk_sz != os && disk_sz != nf.total_size {
+                                        if anomaly_count < 40 {
+                                            lines.push(format!(
+                                                "    [SIZE_MISMATCH] {} (disk={}, old={}, new={})",
+                                                nf.filename, disk_sz, os, nf.total_size
+                                            ));
+                                        }
+                                        anomaly_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if anomaly_count > 40 {
+                        lines.push(format!("    ... and {} more anomalous file(s)", anomaly_count - 40));
+                    }
+                }
+                lines.push(String::new());
+            }
+        }
+    }
+
+    if !activity_log.is_empty() {
+        lines.push(format!("[UI Activity Log ({} entries)]", activity_log.len().min(200)));
+        for entry in activity_log.iter().take(200) {
+            lines.push(entry.clone());
+        }
+        lines.push(String::new());
+    }
+
+    if let Ok(runtime_log) = std::fs::read_to_string(runtime_log_path()) {
+        let tail: Vec<&str> = runtime_log.lines().rev().take(120).collect();
+        if !tail.is_empty() {
+            lines.push("[Runtime Log (patchforge.log tail)]".into());
+            for line in tail.into_iter().rev() {
+                lines.push(line.to_string());
+            }
+            lines.push(String::new());
+        }
+    }
+
+    sanitize_diagnostic_text(&lines.join("\n"), saved_account.as_deref())
+}
+
+#[tauri::command]
+fn export_diagnostic_report(
+    game: Option<InstalledGame>,
+    activity_log: Vec<String>,
+    last_error: Option<String>,
+) -> Result<DiagnosticExportResult, String> {
+    let (_, ts_compact) = format_utc_now();
+    let diag_dir = app_data_dir().join("diagnostics");
+    std::fs::create_dir_all(&diag_dir).map_err(|e| e.to_string())?;
+    let out_path = diag_dir.join(format!("PatchForge-Diagnostics-{}.txt", ts_compact));
+    let report = build_diagnostic_report_text(game.as_ref(), &activity_log, last_error.as_deref());
+    std::fs::write(&out_path, &report).map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer")
+            .arg(format!("/select,{}", out_path.display()))
+            .spawn();
+    }
+
+    let preview: String = report.lines().take(25).collect::<Vec<_>>().join("\n");
+    Ok(DiagnosticExportResult {
+        path: out_path.to_string_lossy().to_string(),
+        preview,
+    })
 }
 
 #[tauri::command]
@@ -1363,7 +1846,8 @@ pub fn run() {
             cancel_steam_qr_login,
             fetch_update_dry_run,
             execute_live_patch,
-            clear_steam_update_queue
+            clear_steam_update_queue,
+            export_diagnostic_report
         ])
         .run(tauri::generate_context!())
         .expect("error while running PatchForge");
@@ -1371,7 +1855,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_patch_cache_in_dir, safe_join_relative, validate_release_url};
+    use super::{
+        build_dry_run_report, clear_patch_cache_in_dir, safe_join_relative,
+        sanitize_diagnostic_text, validate_release_url,
+    };
+    use crate::engine::manifest::{
+        ChunkEntry, DepotDiffInput, DepotManifestDto, FileChangeKind, FileManifestEntry,
+    };
+    use std::collections::HashMap;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -1425,5 +1916,116 @@ mod tests {
         assert!(!app_dir.exists());
         assert!(user_dir.join("keep.txt").exists());
         assert!(user_file.exists());
+    }
+
+    #[test]
+    fn disabled_absent_dlc_skipped_and_missing_file_repairs_via_download() {
+        let dir = tempdir().unwrap();
+        let install_root = dir.path().join("ARK");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(install_root.join("ShooterGame/Content/Paks")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let make_file = |name: &str| FileManifestEntry {
+            filename: name.to_string(),
+            total_size: 1000,
+            flags: 0,
+            sha1: "aa".repeat(20),
+            chunks: vec![ChunkEntry {
+                sha1: "bb".repeat(20),
+                offset: 0,
+                uncompressed_len: 1000,
+                compressed_len: 400,
+            }],
+        };
+        let make_new_file = |name: &str| FileManifestEntry {
+            filename: name.to_string(),
+            total_size: 2000,
+            flags: 0,
+            sha1: "cc".repeat(20),
+            chunks: vec![
+                ChunkEntry {
+                    sha1: "bb".repeat(20),
+                    offset: 1000,
+                    uncompressed_len: 1000,
+                    compressed_len: 400,
+                },
+                ChunkEntry {
+                    sha1: "dd".repeat(20),
+                    offset: 0,
+                    uncompressed_len: 1000,
+                    compressed_len: 500,
+                },
+            ],
+        };
+
+        // Depot 3349320 is disabled in DisabledDLC and missing on disk -> skipped cleanly
+        // Depot 2399831 has pakchunk6-Windows.ucas missing on disk -> falls back to full CDN repair
+        let diffs = vec![
+            DepotDiffInput {
+                depot_id: 3349320,
+                key_app_id: Some(3349320),
+                old_manifest_missing: false,
+                old_manifest: Some(DepotManifestDto {
+                    depot_id: 3349320,
+                    manifest_id: "1".into(),
+                    files: vec![make_file("ShooterGame/Content/Paks/pakchunk5-Windows.ucas")],
+                }),
+                new_manifest: DepotManifestDto {
+                    depot_id: 3349320,
+                    manifest_id: "2".into(),
+                    files: vec![make_new_file("ShooterGame/Content/Paks/pakchunk5-Windows.ucas")],
+                },
+            },
+            DepotDiffInput {
+                depot_id: 2399831,
+                key_app_id: Some(2399830),
+                old_manifest_missing: false,
+                old_manifest: Some(DepotManifestDto {
+                    depot_id: 2399831,
+                    manifest_id: "10".into(),
+                    files: vec![make_file("ShooterGame/Content/Paks/pakchunk6-Windows.ucas")],
+                }),
+                new_manifest: DepotManifestDto {
+                    depot_id: 2399831,
+                    manifest_id: "11".into(),
+                    files: vec![make_new_file("ShooterGame/Content/Paks/pakchunk6-Windows.ucas")],
+                },
+            },
+        ];
+
+        let mut depot_dlc_map = HashMap::new();
+        depot_dlc_map.insert(3349320u32, 3349320u32);
+
+        let report = build_dry_run_report(
+            2399830,
+            "100".into(),
+            "101".into(),
+            &diffs,
+            2048,
+            &install_root,
+            &cache_dir,
+            &[3349320],
+            &depot_dlc_map,
+        )
+        .unwrap();
+
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].filename, "ShooterGame/Content/Paks/pakchunk6-Windows.ucas");
+        assert_eq!(report.files[0].status, FileChangeKind::Repair);
+        assert_eq!(report.files[0].shift_bytes, 0);
+        assert_eq!(report.files[0].download_bytes_uncompressed, 2000);
+        assert!(report.warnings.iter().any(|w| w.contains("disabled in Steam")));
+        assert!(report.warnings.iter().any(|w| w.contains("missing on disk")));
+    }
+
+    #[test]
+    fn sanitize_diagnostic_text_redacts_user_and_last_owner() {
+        let raw = "Logged in as SomeSteamAcc\n\t\"LastOwner\"\t\t\"76561199999999999\"\n";
+        let sanitized = sanitize_diagnostic_text(raw, Some("SomeSteamAcc"));
+        assert!(!sanitized.contains("SomeSteamAcc"));
+        assert!(!sanitized.contains("76561199999999999"));
+        assert!(sanitized.contains("<STEAM_USER>"));
+        assert!(sanitized.contains("<REDACTED>"));
     }
 }

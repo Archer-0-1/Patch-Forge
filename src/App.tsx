@@ -7,6 +7,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  FileDown,
   Flame,
   FolderOpen,
   HardDrive,
@@ -30,6 +31,7 @@ import { checkForAppUpdate } from "./utils/updater";
 import type {
   AppSettings,
   AppView,
+  DiagnosticExportResult,
   InstalledGame,
   LogEntry,
   PatchDryRunReport,
@@ -82,6 +84,7 @@ export default function App() {
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [exportingLogs, setExportingLogs] = useState(false);
 
   const logSeq = useRef(1);
   const [statusLog, setStatusLog] = useState<LogEntry[]>([
@@ -398,16 +401,45 @@ export default function App() {
       await refreshSystem();
     } catch (err) {
       const errMsg = String(err);
-      const hint = settings.fast_mode
-        ? "Turbo Mode aborted: run Steam Verify Integrity if the game fails to launch."
-        : "Safe WAL preserved — reopen PatchForge and run Pre-Flight + Apply to resume.";
-      addLog(`Patch aborted: ${errMsg} (${hint})`, "error");
-      setBanner({ level: "error", text: `${errMsg} — ${hint}` });
       setPatchProgress(null);
       setPatchStatus(null);
+      const discovery = await invoke<SteamDiscoveryResult>("list_installed_games").catch(() => null);
+      const updatedGame = discovery?.games.find((g) => g.acf_path === selectedGame.acf_path);
+      const hasWal = updatedGame?.has_pending_wal ?? false;
+      const hint = settings.fast_mode
+        ? "Turbo Mode aborted: run Steam Verify Integrity if the game fails to launch."
+        : hasWal
+        ? "Safe WAL preserved — reopen PatchForge and run Pre-Flight + Apply to resume."
+        : "No game files were left half-patched (pre-check stopped before writing).";
+      addLog(`Patch aborted: ${errMsg} (${hint})`, "error");
+      setBanner({ level: "error", text: `${errMsg} — ${hint}` });
       await refreshSystem();
     } finally {
       setPatching(false);
+    }
+  };
+
+  const handleExportDiagnostics = async () => {
+    setExportingLogs(true);
+    try {
+      const logLines = statusLog
+        .slice()
+        .reverse()
+        .map((e) => `[${e.time}] [${e.level.toUpperCase()}] ${e.message}`);
+      const res = await invoke<DiagnosticExportResult>("export_diagnostic_report", {
+        game: selectedGame,
+        activityLog: logLines,
+        lastError: banner?.level === "error" ? banner.text : null,
+      });
+      addLog(`Saved redacted diagnostic log: ${res.path}`, "success");
+      setBanner({
+        level: "success",
+        text: `Diagnostic report saved to ${res.path} (personal info redacted). You can upload that .txt file to GitHub Issues or Reddit.`,
+      });
+    } catch (err) {
+      addLog(`Export diagnostics error: ${String(err)}`, "error");
+    } finally {
+      setExportingLogs(false);
     }
   };
 
@@ -620,13 +652,26 @@ export default function App() {
                     )}
                     <span className="break-words">{banner.text}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setBanner(null)}
-                    className="text-zinc-400 hover:text-zinc-100 shrink-0"
-                  >
-                    Dismiss
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {banner.level === "error" && (
+                      <button
+                        type="button"
+                        disabled={exportingLogs}
+                        onClick={handleExportDiagnostics}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-medium transition"
+                      >
+                        <FileDown className="w-3 h-3" />
+                        {exportingLogs ? "Saving..." : "Save Debug Log"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setBanner(null)}
+                      className="text-zinc-400 hover:text-zinc-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -915,6 +960,8 @@ export default function App() {
 
       <ActivityDrawer
         entries={statusLog}
+        exporting={exportingLogs}
+        onExportDiagnostics={handleExportDiagnostics}
         onClear={() =>
           setStatusLog([
             {
