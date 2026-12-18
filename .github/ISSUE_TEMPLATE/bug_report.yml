@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a patching error, crash, or Steam discovery issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **PatchForge for Steam**!
+        Before submitting, click **Save Debug Log** in PatchForge (on the error banner or the bottom **Activity** bar) to generate a privacy-redacted `.txt` report (`PatchForge-Diagnostics-*.txt`).
+
+  - type: input
+    id: version
+    attributes:
+      label: PatchForge Version
+      placeholder: "e.g. v1.0.3"
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game & Steam AppID
+      placeholder: "e.g. ARK: Survival Ascended (2399830)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Patch Mode
+      options:
+        - Safe WAL Mode (default)
+        - Safe WAL + Full SHA-1 Verify
+        - Turbo Mode
+        - Pre-Flight Dry Run / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the error and whether you previously disabled DLCs, verified files, or interrupted an update.
+      placeholder: "Describe what happened and any error text shown..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Debug Log (.txt) / Screenshot
+      description: Drag and drop your `PatchForge-Diagnostics-*.txt` file here (usernames, Steam login, and SteamID64 are already redacted) or paste the error line + screenshot.
+      placeholder: "Drop PatchForge-Diagnostics-*.txt or screenshot here..."

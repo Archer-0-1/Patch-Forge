@@ -73,6 +73,9 @@ export function HeaderBar({
             <h1 className="font-semibold tracking-tight text-base text-zinc-100 leading-none">
               PatchForge
             </h1>
+            <span className="text-[11px] font-medium text-zinc-400 hidden sm:inline">
+              for Steam
+            </span>
             <span className="text-[11px] font-mono font-medium text-emerald-400/90 tabular-nums">
               v{version}
             </span>
@@ -110,7 +113,7 @@ export function HeaderBar({
             type="button"
             onClick={onOpenUpdate}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70"
-            title={`PatchForge v${availableUpdateVersion} is available on GitHub`}
+            title={`PatchForge for Steam v${availableUpdateVersion} is available on GitHub`}
           >
             <ArrowUpCircle className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span>Update v{availableUpdateVersion}</span>

@@ -1,11 +1,12 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronUp, Copy, Check, FileDown, Terminal, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, Check, ExternalLink, FileDown, Terminal, Trash2 } from "lucide-react";
 import type { LogEntry } from "../types";
 
 interface ActivityDrawerProps {
   entries: LogEntry[];
   exporting?: boolean;
   onExportDiagnostics: () => void;
+  onReportIssue: () => void;
   onClear: () => void;
 }
 
@@ -20,6 +21,7 @@ export function ActivityDrawer({
   entries,
   exporting,
   onExportDiagnostics,
+  onReportIssue,
   onClear,
 }: ActivityDrawerProps) {
   const [expanded, setExpanded] = useState(false);
@@ -72,6 +74,15 @@ export function ActivityDrawer({
           >
             <FileDown className="w-3 h-3" />
             {exporting ? "Saving..." : "Save Debug Log"}
+          </button>
+          <button
+            type="button"
+            onClick={onReportIssue}
+            title="Open the GitHub Bug Report form to upload a debug log or screenshot"
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-300"
+          >
+            <ExternalLink className="w-3 h-3" />
+            Report Issue
           </button>
 
           {expanded && (

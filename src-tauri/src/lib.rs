@@ -1632,7 +1632,7 @@ fn build_diagnostic_report_text(
 
     let mut lines: Vec<String> = Vec::new();
     lines.push("======================================================================".into());
-    lines.push(format!("PatchForge v{} Diagnostic Report (Generated {})", sys_info.app_version, utc_ts));
+    lines.push(format!("PatchForge for Steam v{} Diagnostic Report (Generated {})", sys_info.app_version, utc_ts));
     lines.push("NOTE: Steam login tokens, passwords, SteamID64 LastOwner, and local usernames are redacted.".into());
     lines.push("======================================================================".into());
     lines.push(String::new());
@@ -1874,6 +1874,10 @@ mod tests {
         .is_ok());
         assert!(validate_release_url(
             "https://github.com/Archer-0-1/Patch-Forge/releases/download/v1.0.1/PatchForge_1.0.1_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/Archer-0-1/Patch-Forge/issues/new?template=bug_report.yml"
         )
         .is_ok());
         assert!(validate_release_url(

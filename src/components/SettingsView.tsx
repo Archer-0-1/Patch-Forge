@@ -201,7 +201,7 @@ export function SettingsView({
         <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-zinc-200">PatchForge Updates</h3>
+              <h3 className="text-sm font-semibold text-zinc-200">PatchForge for Steam Updates</h3>
               <span className="text-xs font-mono text-emerald-400">v{appVersion}</span>
             </div>
             <p className="text-xs text-zinc-400">

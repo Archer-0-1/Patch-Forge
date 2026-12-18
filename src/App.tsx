@@ -27,7 +27,7 @@ import { QrLoginModal } from "./components/QrLoginModal";
 import { SelfTestView } from "./components/SelfTestView";
 import { SettingsView } from "./components/SettingsView";
 import { formatBytes } from "./utils/format";
-import { checkForAppUpdate } from "./utils/updater";
+import { checkForAppUpdate, GITHUB_BUG_REPORT_URL } from "./utils/updater";
 import type {
   AppSettings,
   AppView,
@@ -434,7 +434,7 @@ export default function App() {
       addLog(`Saved redacted diagnostic log: ${res.path}`, "success");
       setBanner({
         level: "success",
-        text: `Diagnostic report saved to ${res.path} (personal info redacted). You can upload that .txt file to GitHub Issues or Reddit.`,
+        text: `Diagnostic report saved to ${res.path} (personal info redacted). Attach that .txt file via "Report Issue" on GitHub or Reddit.`,
       });
     } catch (err) {
       addLog(`Export diagnostics error: ${String(err)}`, "error");
@@ -654,15 +654,25 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     {banner.level === "error" && (
-                      <button
-                        type="button"
-                        disabled={exportingLogs}
-                        onClick={handleExportDiagnostics}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-medium transition"
-                      >
-                        <FileDown className="w-3 h-3" />
-                        {exportingLogs ? "Saving..." : "Save Debug Log"}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={exportingLogs}
+                          onClick={handleExportDiagnostics}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-medium transition"
+                        >
+                          <FileDown className="w-3 h-3" />
+                          {exportingLogs ? "Saving..." : "Save Debug Log"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenUrl(GITHUB_BUG_REPORT_URL)}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900/70 hover:bg-zinc-800 border border-rose-500/35 text-rose-100 font-medium transition"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Report Issue
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -962,6 +972,7 @@ export default function App() {
         entries={statusLog}
         exporting={exportingLogs}
         onExportDiagnostics={handleExportDiagnostics}
+        onReportIssue={() => handleOpenUrl(GITHUB_BUG_REPORT_URL)}
         onClear={() =>
           setStatusLog([
             {

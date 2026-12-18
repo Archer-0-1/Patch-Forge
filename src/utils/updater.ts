@@ -4,6 +4,8 @@ export const GITHUB_RELEASES_API =
   "https://api.github.com/repos/Archer-0-1/Patch-Forge/releases/latest";
 export const GITHUB_RELEASES_PAGE =
   "https://github.com/Archer-0-1/Patch-Forge/releases/latest";
+export const GITHUB_BUG_REPORT_URL =
+  "https://github.com/Archer-0-1/Patch-Forge/issues/new?template=bug_report.yml";
 
 function parseSemver(raw: string): { nums: [number, number, number]; pre: string | null } {
   const trimmed = raw.trim().replace(/^v/i, "");

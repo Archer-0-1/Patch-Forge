@@ -1,8 +1,10 @@
-# PatchForge — Crash-Safe In-Place Steam Patcher
+# PatchForge for Steam — Crash-Safe In-Place Steam Patcher
 
-**PatchForge** updates massive Unreal Engine 5 games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188 GB of temporary SSD space just to apply a 500 MB patch).
+**PatchForge for Steam** updates massive Unreal Engine 5 Steam games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188 GB of temporary SSD space just to apply a 500 MB patch).
 
-![PatchForge Pre-Flight Dry Run](docs/screenshot-patcher.png)
+> *Independent, unofficial open-source utility — PatchForge for Steam is not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam.*
+
+![PatchForge for Steam Pre-Flight Dry Run](docs/screenshot-patcher.png)
 
 ---
 
@@ -22,8 +24,8 @@
 
 1. **Extent Coalescing & Topological Move Scheduler:** Groups thousands of 1 MB Steam manifest chunks with matching displacement into contiguous sequential I/O extents and breaks dependency cycles in RAM.
 2. **Double-Buffered Crash-Safe WAL (`PFORGE02`):** Alternates active 32 MB redo windows across `.wal.win.0` / `.wal.win.1` with SHA-1 verification and build-fingerprint guards so interrupted patches resume cleanly without corrupting files.
-3. **Multi-Drive Steam & Custom Library Discovery:** Automatically scans Windows Registry (`HKCU` & `HKLM`), `libraryfolders.vdf`, standard drive paths (`C:`–`Z:`), beta branches, and user-added custom Steam library folders.
-4. **Pre-Flight Safety Guards:** Blocks patching if Steam or any process inside the game folder is running, spot-checks old-build SHA-1s before mutating bytes, checks free disk space on both game and cache drives, and cleans Steam's queued staging residuals (`appmanifest_*.acf` + `downloading/`).
+3. **Multi-Drive Steam, Beta & DLC Discovery:** Automatically scans Windows Registry (`HKCU` & `HKLM`), `libraryfolders.vdf`, standard drive paths (`C:`–`Z:`), beta branches, Steam `DisabledDLC` settings, and user-added custom Steam library folders.
+4. **Pre-Flight Safety Guards & Missing File Repair:** Blocks patching if Steam or any process inside the game folder is running, validates target files upfront before touching bytes, skips disabled absent DLC depots, downloads missing `.pak`/`.ucas` files cleanly from Steam CDN, and cleans Steam's queued staging residuals (`appmanifest_*.acf` + `downloading/`).
 5. **Self-Contained Sidecar:** Bundles a single-file self-contained `SteamSidecar` (`.NET 8` + `SteamKit2 3.5.0`) so end users do **not** need the .NET runtime installed.
 6. **Built-in Engine Self-Test:** Run a 32–128 MB synthetic UE5 crash-recovery benchmark on a temporary dummy file right inside the app before ever touching your game.
 
@@ -73,7 +75,17 @@ npm run tauri build   # release exe + NSIS installer
 - Always exit **Steam** and close the target game before clicking **Apply In-Place Patch**.
 - **Safe WAL Mode (default)** preserves crash recovery via `.patchforge.wal` at the cost of a small 32 MB redo-window write per chunk window.
 - **Turbo Mode** disables the WAL journal for maximum NVMe speed; only use it when power and system stability are assured.
-- If a game directory is modified by non-Steam tools (e.g., manual binary edits), PatchForge aborts before touching any file and recommends **Steam → Verify integrity of game files**.
+- If a game directory is modified by non-Steam tools (e.g., manual binary edits or a broken half-written update), PatchForge aborts before touching any file and recommends **Steam → Verify integrity of game files**.
+- Disabled optional DLC depots (e.g., unchecked ARK expansion maps) that are not present on disk are skipped automatically; missing expected files without a pending `.wal` fall back to clean CDN repair downloads.
+
+---
+
+## Troubleshooting & Bug Reports
+
+If you run into an error or unexpected behavior:
+1. Click **Save Debug Log** on the error banner (or in the bottom **Activity** bar).
+2. PatchForge saves a privacy-redacted report (`%LOCALAPPDATA%\PatchForge\diagnostics\PatchForge-Diagnostics-<timestamp>.txt`) with Windows usernames, Steam account names, and `LastOwner` SteamID64 automatically scrubbed.
+3. Click **Report Issue** in PatchForge (or open a [Bug Report on GitHub](https://github.com/Archer-0-1/Patch-Forge/issues/new?template=bug_report.yml)) and drag-and-drop that `.txt` file along with a screenshot.
 
 ---
 
@@ -94,9 +106,9 @@ Every version tag matching `v*` triggers `.github/workflows/release.yml` on `win
 
 To bump versions, run tests, tag, and publish a new release automatically:
 ```powershell
-.\scripts\cut-release.ps1 -Version 1.0.1
+.\scripts\cut-release.ps1 -Version 1.0.3
 ```
-You can also re-run or publish a release manually from the **Actions → Release PatchForge** tab on GitHub.
+You can also re-run or publish a release manually from the **Actions → Release PatchForge for Steam** tab on GitHub.
 
 ---
 

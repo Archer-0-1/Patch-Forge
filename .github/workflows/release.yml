@@ -1,4 +1,4 @@
-name: Release PatchForge
+name: Release PatchForge for Steam
 
 on:
   push:
@@ -119,7 +119,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
           } else {
-            $flags = @("--title", "PatchForge $tag", "--generate-notes")
+            $flags = @("--title", "PatchForge for Steam $tag", "--generate-notes")
             if ("${{ inputs.prerelease }}" -eq "true") {
               $flags += "--prerelease"
             }
