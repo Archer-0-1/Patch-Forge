@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "patchforge"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "bincode",
