@@ -26,6 +26,7 @@ import { PatchProgressPanel } from "./components/PatchProgressPanel";
 import { QrLoginModal } from "./components/QrLoginModal";
 import { SelfTestView } from "./components/SelfTestView";
 import { SettingsView } from "./components/SettingsView";
+import { UpdateActions } from "./components/UpdateActions";
 import { formatBytes } from "./utils/format";
 import { checkForAppUpdate, GITHUB_BUG_REPORT_URL } from "./utils/updater";
 import type {
@@ -40,6 +41,7 @@ import type {
   SyntheticTestResult,
   SystemInfo,
   UpdateCheckResult,
+  UpdateProgressState,
 } from "./types";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -84,6 +86,9 @@ export default function App() {
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [appUpdating, setAppUpdating] = useState(false);
+  const [appUpdateProgress, setAppUpdateProgress] = useState<UpdateProgressState | null>(null);
+  const [appUpdateError, setAppUpdateError] = useState<string | null>(null);
   const [exportingLogs, setExportingLogs] = useState(false);
 
   const logSeq = useRef(1);
@@ -170,9 +175,61 @@ export default function App() {
     [addLog]
   );
 
+  const handleAutoUpdate = useCallback(async () => {
+    if (patching || appUpdating) return;
+    setAppUpdating(true);
+    setAppUpdateError(null);
+    setUpdateDismissed(false);
+    setAppUpdateProgress({
+      phase: "checking",
+      message: "Preparing update check...",
+      downloaded_bytes: 0,
+      total_bytes: null,
+      percent: null,
+    });
+    addLog("Starting in-app PatchForge update...");
+    try {
+      const res = await invoke<{
+        version: string;
+        install_kind: "nsis" | "portable";
+        asset_name: string;
+        sha256: string;
+      }>("install_app_update");
+      addLog(
+        `Verified ${res.asset_name} (SHA-256 ${res.sha256.slice(0, 12)}…). Restarting to apply v${res.version}...`,
+        "success"
+      );
+    } catch (err) {
+      const msg = String(err);
+      setAppUpdating(false);
+      setAppUpdateProgress(null);
+      if (msg.toLowerCase().includes("cancelled")) {
+        addLog("In-app update cancelled.", "info");
+      } else {
+        setAppUpdateError(msg);
+        addLog(`In-app update failed: ${msg}`, "error");
+      }
+    }
+  }, [addLog, appUpdating, patching]);
+
+  const handleCancelAppUpdate = useCallback(async () => {
+    try {
+      await invoke("cancel_app_update");
+    } catch {}
+  }, []);
+
   useEffect(() => {
     refreshSystem();
     runUpdateCheck(false);
+    invoke<string | null>("take_last_update_error")
+      .then((msg) => {
+        if (msg) {
+          setAppUpdateError(msg);
+          setBanner({ level: "error", text: msg });
+          addLog(msg, "error");
+        }
+      })
+      .catch(() => {});
     const timer = setInterval(async () => {
       try {
         setSteamRunning(await invoke<boolean>("get_steam_status"));
@@ -251,6 +308,9 @@ export default function App() {
       listen<string>("close-blocked", (e) => {
         setCloseBlockedMsg(e.payload);
         addLog(e.payload, "warn");
+      }),
+      listen<UpdateProgressState>("update-progress", (e) => {
+        setAppUpdateProgress(e.payload);
       }),
     ];
 
@@ -594,44 +654,39 @@ export default function App() {
               {updateInfo?.status === "available" && !updateDismissed && (
                 <div
                   role="status"
-                  className="px-4 py-3 rounded-xl bg-cyan-500/12 border border-cyan-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-cyan-100"
+                  className="px-4 py-3 rounded-xl bg-cyan-500/12 border border-cyan-500/40 space-y-2 text-xs text-cyan-100"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Download className="w-4 h-4 text-cyan-400 shrink-0" />
-                    <span>
-                      <strong className="text-cyan-200">
-                        PatchForge v{updateInfo.latestVersion}
-                      </strong>{" "}
-                      is available on GitHub (current: v{updateInfo.currentVersion}).
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Download className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <span>
+                        <strong className="text-cyan-200">
+                          PatchForge v{updateInfo.latestVersion}
+                        </strong>{" "}
+                        is available on GitHub (current: v{updateInfo.currentVersion}).
+                      </span>
+                    </div>
+                    {!appUpdating && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdateDismissed(true)}
+                        className="text-xs text-zinc-400 hover:text-zinc-200 px-1.5 py-0.5 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 shrink-0"
+                      >
+                        Dismiss
+                      </button>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleOpenUrl(updateInfo.installerUrl ?? updateInfo.releaseUrl)
-                      }
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition"
-                    >
-                      <Download className="w-3 h-3" />
-                      Download Installer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenUrl(updateInfo.releaseUrl)}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 transition"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      Release Notes
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setUpdateDismissed(true)}
-                      className="text-zinc-400 hover:text-zinc-200 px-1"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
+                  <UpdateActions
+                    updateInfo={updateInfo}
+                    installKind={systemInfo?.install_kind ?? "nsis"}
+                    patching={patching}
+                    updating={appUpdating}
+                    progress={appUpdateProgress}
+                    error={appUpdateError}
+                    onAutoUpdate={handleAutoUpdate}
+                    onCancelUpdate={handleCancelAppUpdate}
+                    onOpenUrl={handleOpenUrl}
+                  />
                 </div>
               )}
 
@@ -963,7 +1018,12 @@ export default function App() {
           appVersion={systemInfo?.app_version ?? pkg.version}
           updateChecking={updateChecking}
           updateInfo={updateInfo}
+          appUpdating={appUpdating}
+          appUpdateProgress={appUpdateProgress}
+          appUpdateError={appUpdateError}
           onCheckUpdates={() => runUpdateCheck(true)}
+          onAutoUpdate={handleAutoUpdate}
+          onCancelUpdate={handleCancelAppUpdate}
           onOpenUrl={handleOpenUrl}
         />
       )}

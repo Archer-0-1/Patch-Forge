@@ -1,8 +1,6 @@
 import React from "react";
 import {
   CheckCircle2,
-  Download,
-  ExternalLink,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -13,8 +11,9 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { UpdateActions } from "./UpdateActions";
 import { formatBytes } from "../utils/format";
-import type { AppSettings, SystemInfo, UpdateCheckResult } from "../types";
+import type { AppSettings, SystemInfo, UpdateCheckResult, UpdateProgressState } from "../types";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -32,7 +31,12 @@ interface SettingsViewProps {
   appVersion: string;
   updateChecking: boolean;
   updateInfo: UpdateCheckResult | null;
+  appUpdating: boolean;
+  appUpdateProgress: UpdateProgressState | null;
+  appUpdateError: string | null;
   onCheckUpdates: () => void;
+  onAutoUpdate: () => void;
+  onCancelUpdate: () => void;
   onOpenUrl: (url: string) => void;
 }
 
@@ -52,7 +56,12 @@ export function SettingsView({
   appVersion,
   updateChecking,
   updateInfo,
+  appUpdating,
+  appUpdateProgress,
+  appUpdateError,
   onCheckUpdates,
+  onAutoUpdate,
+  onCancelUpdate,
   onOpenUrl,
 }: SettingsViewProps) {
   return (
@@ -198,51 +207,36 @@ export function SettingsView({
         </section>
 
         {/* System Diagnostics, Updates & Session */}
-        <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-zinc-200">PatchForge for Steam Updates</h3>
-              <span className="text-xs font-mono text-emerald-400">v{appVersion}</span>
+        <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-zinc-200">PatchForge for Steam Updates</h3>
+                <span className="text-xs font-mono text-emerald-400">v{appVersion}</span>
+                {systemInfo?.install_kind && (
+                  <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-medium text-zinc-300 uppercase">
+                    {systemInfo.install_kind === "nsis" ? "Installed" : "Portable"}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-zinc-400">
+                {updateChecking
+                  ? "Checking GitHub Releases..."
+                  : updateInfo?.status === "available"
+                  ? `v${updateInfo.latestVersion} is available on GitHub Releases.`
+                  : updateInfo?.status === "up_to_date"
+                  ? `You are on the latest release (v${updateInfo.latestVersion ?? appVersion}).`
+                  : updateInfo?.status === "error"
+                  ? `Could not check releases: ${updateInfo.error ?? "network error"}`
+                  : "Checks Archer-0-1/Patch-Forge releases on GitHub."}
+              </p>
             </div>
-            <p className="text-xs text-zinc-400">
-              {updateChecking
-                ? "Checking GitHub Releases..."
-                : updateInfo?.status === "available"
-                ? `v${updateInfo.latestVersion} is available on GitHub Releases.`
-                : updateInfo?.status === "up_to_date"
-                ? `You are on the latest release (v${updateInfo.latestVersion ?? appVersion}).`
-                : updateInfo?.status === "error"
-                ? `Could not check releases: ${updateInfo.error ?? "network error"}`
-                : "Checks Archer-0-1/Patch-Forge releases on GitHub."}
-            </p>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {updateInfo?.status === "available" && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onOpenUrl(updateInfo.installerUrl ?? updateInfo.releaseUrl)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Download Installer
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenUrl(updateInfo.releaseUrl)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 transition"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Release Notes
-                </button>
-              </>
-            )}
             <button
               type="button"
-              disabled={updateChecking}
+              disabled={updateChecking || appUpdating}
               onClick={onCheckUpdates}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-45 border border-zinc-700 text-xs font-medium text-zinc-100 transition"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-45 border border-zinc-700 text-xs font-medium text-zinc-100 transition shrink-0"
             >
               {updateChecking ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
@@ -252,6 +246,22 @@ export function SettingsView({
               Check for Updates
             </button>
           </div>
+
+          {updateInfo?.status === "available" && (
+            <div className="pt-3 border-t border-zinc-800/80">
+              <UpdateActions
+                updateInfo={updateInfo}
+                installKind={systemInfo?.install_kind ?? "nsis"}
+                patching={patching}
+                updating={appUpdating}
+                progress={appUpdateProgress}
+                error={appUpdateError}
+                onAutoUpdate={onAutoUpdate}
+                onCancelUpdate={onCancelUpdate}
+                onOpenUrl={onOpenUrl}
+              />
+            </div>
+          )}
         </section>
 
         <section className="grid grid-cols-1 md:grid-cols-2 gap-4">

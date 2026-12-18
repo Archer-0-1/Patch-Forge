@@ -91,6 +91,7 @@ export interface SystemInfo {
   cache_dir: string;
   cache_free_bytes: number;
   cache_used_bytes: number;
+  install_kind?: "nsis" | "portable";
 }
 
 export interface PatchProgressState {
@@ -126,6 +127,18 @@ export interface UpdateCheckResult {
   latestVersion: string | null;
   releaseUrl: string;
   installerUrl: string | null;
+  portableUrl: string | null;
+  checksumsUrl: string | null;
+  installerSize: number | null;
+  portableSize: number | null;
   publishedAt: string | null;
   error?: string;
+}
+
+export interface UpdateProgressState {
+  phase: "checking" | "downloading" | "verifying" | "preparing" | "restarting";
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
 }

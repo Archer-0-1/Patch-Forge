@@ -37,6 +37,12 @@ export function compareSemver(a: string, b: string): number {
 interface GitHubAsset {
   name?: string;
   browser_download_url?: string;
+  size?: number;
+}
+
+function safeGitHubUrl(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  return raw.startsWith("https://github.com/Archer-0-1/Patch-Forge/") ? raw : null;
 }
 
 interface GitHubReleaseResponse {
@@ -74,10 +80,19 @@ export async function checkForAppUpdate(currentVersion: string): Promise<UpdateC
     const releaseUrl = data.html_url?.startsWith("https://github.com/Archer-0-1/Patch-Forge/")
       ? data.html_url
       : GITHUB_RELEASES_PAGE;
-    const setupAsset = (data.assets ?? []).find((a) =>
+    const assets = data.assets ?? [];
+    const setupAsset = assets.find((a) =>
       (a.name ?? "").toLowerCase().endsWith("setup.exe")
     );
-    const installerUrl = setupAsset?.browser_download_url ?? null;
+    const portableAsset = assets.find((a) =>
+      (a.name ?? "").toLowerCase().endsWith("-windows-x64-portable.zip")
+    );
+    const checksumsAsset = assets.find(
+      (a) => (a.name ?? "").toLowerCase() === "sha256sums.txt"
+    );
+    const installerUrl = safeGitHubUrl(setupAsset?.browser_download_url);
+    const portableUrl = safeGitHubUrl(portableAsset?.browser_download_url);
+    const checksumsUrl = safeGitHubUrl(checksumsAsset?.browser_download_url);
 
     const available = compareSemver(latestVersion, currentVersion) > 0;
 
@@ -87,6 +102,10 @@ export async function checkForAppUpdate(currentVersion: string): Promise<UpdateC
       latestVersion,
       releaseUrl,
       installerUrl,
+      portableUrl,
+      checksumsUrl,
+      installerSize: typeof setupAsset?.size === "number" ? setupAsset.size : null,
+      portableSize: typeof portableAsset?.size === "number" ? portableAsset.size : null,
       publishedAt: data.published_at ?? null,
     };
   } catch (err) {
@@ -100,6 +119,10 @@ export async function checkForAppUpdate(currentVersion: string): Promise<UpdateC
       latestVersion: null,
       releaseUrl: GITHUB_RELEASES_PAGE,
       installerUrl: null,
+      portableUrl: null,
+      checksumsUrl: null,
+      installerSize: null,
+      portableSize: null,
       publishedAt: null,
       error: message,
     };

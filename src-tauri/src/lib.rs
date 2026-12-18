@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod updater;
 
 use engine::executor::{
     execute_file_plan, select_fast_verify_offsets, verify_file_chunks_parallel,
@@ -208,6 +209,7 @@ pub struct SystemInfo {
     pub cache_dir: String,
     pub cache_free_bytes: u64,
     pub cache_used_bytes: u64,
+    pub install_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +535,7 @@ fn get_system_info() -> SystemInfo {
         cache_dir: cache.to_string_lossy().to_string(),
         cache_free_bytes,
         cache_used_bytes,
+        install_kind: updater::detect_install_kind().as_str().to_string(),
     }
 }
 
@@ -602,6 +605,7 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
         return Err("Invalid URL format.".to_string());
     }
     let allowed = url.starts_with("https://github.com/Archer-0-1/Patch-Forge/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
         || url.starts_with("https://objects.githubusercontent.com/");
     if !allowed {
         return Err("Blocked external URL outside PatchForge GitHub releases.".to_string());
@@ -1815,9 +1819,37 @@ fn clear_steam_update_queue(game: InstalledGame) -> Result<String, String> {
     ))
 }
 
+#[tauri::command]
+async fn install_app_update(app: AppHandle) -> Result<updater::UpdateLaunchResult, String> {
+    if IS_PATCHING.load(Ordering::SeqCst) {
+        return Err("Cannot update PatchForge while a game patch is in progress.".to_string());
+    }
+    let _ = cancel_steam_qr_login();
+    tokio::task::spawn_blocking(move || updater::run_in_app_update(app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_app_update() {
+    updater::cancel_active_update();
+}
+
+#[tauri::command]
+fn take_last_update_error() -> Option<String> {
+    updater::take_last_update_error()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|_app| {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                updater::cleanup_stale_staging_dirs();
+            });
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if IS_PATCHING.load(Ordering::SeqCst) {
@@ -1826,6 +1858,8 @@ pub fn run() {
                         "close-blocked",
                         "Patching is in progress! Do NOT close PatchForge or open Steam until it finishes.",
                     );
+                } else if updater::is_updating() {
+                    updater::cancel_active_update();
                 }
             }
         })
@@ -1847,7 +1881,10 @@ pub fn run() {
             fetch_update_dry_run,
             execute_live_patch,
             clear_steam_update_queue,
-            export_diagnostic_report
+            export_diagnostic_report,
+            install_app_update,
+            cancel_app_update,
+            take_last_update_error
         ])
         .run(tauri::generate_context!())
         .expect("error while running PatchForge");
