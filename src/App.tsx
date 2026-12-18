@@ -147,6 +147,9 @@ export default function App() {
   const runUpdateCheck = useCallback(
     async (manual = false) => {
       setUpdateChecking(true);
+      if (manual) {
+        setAppUpdateError(null);
+      }
       const currentVer = pkg.version;
       const res = await checkForAppUpdate(currentVer);
       setUpdateInfo(res);

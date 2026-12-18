@@ -192,13 +192,22 @@ pub fn take_last_update_error() -> Option<String> {
     }
 }
 
-pub fn cleanup_stale_staging_dirs() {
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        if !stripped.to_ascii_uppercase().starts_with("UNC\\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p.to_path_buf()
+}
+
+pub fn cleanup_stale_staging_dirs_in(root: &Path, current_pid: u32) {
     if is_updating() {
         return;
     }
-    let active_prefix = format!("staging-{}-", std::process::id());
-    let root = updates_root_dir();
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    let active_prefix = format!("staging-{}-", current_pid);
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
@@ -208,6 +217,11 @@ pub fn cleanup_stale_staging_dirs() {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
+}
+
+pub fn cleanup_stale_staging_dirs() {
+    let root = updates_root_dir();
+    cleanup_stale_staging_dirs_in(&root, std::process::id());
     let log_path = update_log_path();
     if let Ok(meta) = std::fs::metadata(&log_path) {
         if meta.len() > 64 * 1024 {
@@ -696,22 +710,24 @@ $maxBytes = [int64]$env:PF_DL_MAX_BYTES
 $timeoutSec = [int]$env:PF_DL_TIMEOUT_SEC
 if ($timeoutSec -le 0) { $timeoutSec = 300 }
 
-$uri = [System.Uri]$url
-Assert-AllowedUri -Uri $uri -AllowCdn $false
-
 $partPath = "$outPath.part"
-$parent = Split-Path -Parent $outPath
-if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-if (Test-Path -LiteralPath $partPath) { Remove-Item -LiteralPath $partPath -Force }
-
-$handler = New-Object System.Net.Http.HttpClientHandler
-$handler.AllowAutoRedirect = $false
-$client = New-Object System.Net.Http.HttpClient($handler)
-$client.Timeout = [TimeSpan]::FromSeconds($timeoutSec)
-$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', $ua) | Out-Null
-
+$handler = $null
+$client = $null
 $resp = $null
 try {
+    $uri = [System.Uri]$url
+    Assert-AllowedUri -Uri $uri -AllowCdn $false
+
+    $parent = Split-Path -Parent $outPath
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    if (Test-Path -LiteralPath $partPath) { Remove-Item -LiteralPath $partPath -Force }
+
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds($timeoutSec)
+    $client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', $ua) | Out-Null
+
     $current = $uri
     for ($hop = 0; $hop -le 8; $hop++) {
         $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $current)
@@ -778,8 +794,8 @@ try {
     exit 1
 } finally {
     if ($resp) { $resp.Dispose() }
-    $client.Dispose()
-    $handler.Dispose()
+    if ($client) { $client.Dispose() }
+    if ($handler) { $handler.Dispose() }
 }
 "#;
 
@@ -920,8 +936,9 @@ if (-not $rootFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
     $rootFull += [System.IO.Path]::DirectorySeparatorChar
 }
 
-$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+$archive = $null
 try {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     foreach ($entry in $archive.Entries) {
         $rel = $entry.FullName
         if ([string]::IsNullOrEmpty($rel) -or $rel.Contains([char]0)) { throw 'Unsafe archive entry.' }
@@ -940,8 +957,11 @@ try {
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
         }
     }
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
 } finally {
-    $archive.Dispose()
+    if ($archive) { $archive.Dispose() }
 }
 "#;
 
@@ -1088,7 +1108,9 @@ try {
     Wait-ParentExit
 
     if ($job.mode -eq 'nsis') {
-        $argsLine = "/P /UPDATE /D=$($job.install_dir)"
+        $instDir = $job.install_dir
+        if ($instDir.Length -gt 3) { $instDir = $instDir.TrimEnd('\') }
+        $argsLine = "/P /UPDATE /D=$instDir"
         Write-UpdateLog "Launching installer: $($job.payload_path) $argsLine"
         $proc = Start-Process -FilePath $job.payload_path -ArgumentList $argsLine -Wait -PassThru
         $code = if ($null -ne $proc) { $proc.ExitCode } else { -1 }
@@ -1181,8 +1203,10 @@ fn spawn_detached_updater(_script_path: &Path) -> Result<(), String> {
 pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
     let _guard = UpdateSessionGuard::try_acquire()?;
 
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Could not locate current executable: {}", e))?;
+    let current_exe = strip_verbatim_prefix(
+        &std::env::current_exe()
+            .map_err(|e| format!("Could not locate current executable: {}", e))?,
+    );
     let install_dir = current_exe
         .parent()
         .ok_or_else(|| "Could not determine PatchForge install directory.".to_string())?
@@ -1447,11 +1471,13 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compare_semver, detect_install_kind_for_dir, parse_sha256sums, resolve_expected_sha256,
-        select_asset_for_install, sha256_bytes_hex, sha256_file_hex, validate_asset_filename,
-        validate_download_url, GitHubAssetDto, InstallKind,
+        cleanup_stale_staging_dirs_in, compare_semver, detect_install_kind_for_dir,
+        parse_sha256sums, resolve_expected_sha256, select_asset_for_install, sha256_bytes_hex,
+        sha256_file_hex, strip_verbatim_prefix, validate_asset_filename, validate_download_url,
+        GitHubAssetDto, InstallKind,
     };
     use std::cmp::Ordering;
+    use std::path::Path;
     use tempfile::tempdir;
 
     #[test]
@@ -1618,5 +1644,94 @@ mod tests {
                 .name,
             "PatchForge-v1.0.4-windows-x64-portable.zip"
         );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_and_staging_cleanup_preserve_active_dirs() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\AppData\Local\PatchForge")),
+            Path::new(r"C:\Users\demo\AppData\Local\PatchForge")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Games\PatchForge")),
+            Path::new(r"C:\Games\PatchForge")
+        );
+
+        let dir = tempdir().unwrap();
+        let old_stage = dir.path().join("staging-100-1700000000");
+        let cur_stage = dir.path().join("staging-4242-1700000001");
+        let unrelated = dir.path().join("keep-dir");
+        std::fs::create_dir_all(&old_stage).unwrap();
+        std::fs::create_dir_all(&cur_stage).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(old_stage.join("old.bin"), b"1").unwrap();
+        std::fs::write(cur_stage.join("cur.bin"), b"2").unwrap();
+        std::fs::write(dir.path().join("last-update-error.txt"), b"keep").unwrap();
+
+        cleanup_stale_staging_dirs_in(dir.path(), 4242);
+
+        assert!(!old_stage.exists());
+        assert!(cur_stage.join("cur.bin").exists());
+        assert!(unrelated.exists());
+        assert!(dir.path().join("last-update-error.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encoded_command_base64_and_portable_zip_extraction_work_and_block_zip_slip() {
+        use super::{encode_ps_utf16le_base64, extract_portable_zip, CREATE_NO_WINDOW};
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        assert_eq!(encode_ps_utf16le_base64(""), "");
+        assert_eq!(encode_ps_utf16le_base64("a"), "YQA=");
+        assert_eq!(encode_ps_utf16le_base64("ab"), "YQBiAA==");
+        assert_eq!(encode_ps_utf16le_base64("abc"), "YQBiAGMA");
+
+        let dir = tempdir().unwrap();
+        let good_zip = dir.path().join("good.zip");
+        let bad_zip = dir.path().join("slip.zip");
+        let make_zips_ps = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$fs1 = [System.IO.File]::Open($env:T_GOOD, [System.IO.FileMode]::Create)
+$z1 = New-Object System.IO.Compression.ZipArchive($fs1, [System.IO.Compression.ZipArchiveMode]::Create)
+$payload = New-Object byte[] (128 * 1024)
+$payload[0] = 0x4D; $payload[1] = 0x5A
+foreach ($n in @('PatchForge.exe', 'SteamSidecar.exe')) {
+    $e = $z1.CreateEntry($n); $s = $e.Open(); $s.Write($payload, 0, $payload.Length); $s.Dispose()
+}
+$z1.Dispose(); $fs1.Dispose()
+
+$fs2 = [System.IO.File]::Open($env:T_BAD, [System.IO.FileMode]::Create)
+$z2 = New-Object System.IO.Compression.ZipArchive($fs2, [System.IO.Compression.ZipArchiveMode]::Create)
+$e2 = $z2.CreateEntry('../escaped.txt'); $s2 = $e2.Open()
+$b2 = [Text.Encoding]::ASCII.GetBytes('bad'); $s2.Write($b2, 0, $b2.Length); $s2.Dispose()
+$z2.Dispose(); $fs2.Dispose()
+"#;
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-EncodedCommand", &encode_ps_utf16le_base64(make_zips_ps)])
+            .env("T_GOOD", &good_zip)
+            .env("T_BAD", &bad_zip)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let good_out = dir.path().join("good_out");
+        let (exe, sidecar) = extract_portable_zip(&good_zip, &good_out).unwrap();
+        assert!(exe.is_file());
+        assert!(sidecar.is_file());
+        assert_eq!(std::fs::metadata(&exe).unwrap().len(), 128 * 1024);
+
+        let bad_out = dir.path().join("bad_out");
+        let err = extract_portable_zip(&bad_zip, &bad_out).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("traversal"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(!dir.path().join("escaped.txt").exists());
     }
 }
