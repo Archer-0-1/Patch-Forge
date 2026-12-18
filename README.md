@@ -1,7 +1,16 @@
 # PatchForge for Steam — Crash-Safe In-Place Steam Patcher
 
-**PatchForge for Steam** updates massive Unreal Engine 5 Steam games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188 GB of temporary SSD space just to apply a 500 MB patch).
+[![Latest Release](https://img.shields.io/github/v/release/Archer-0-1/Patch-Forge?label=Latest%20Release&color=10b981)](https://github.com/Archer-0-1/Patch-Forge/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/Archer-0-1/Patch-Forge/total?label=Downloads&color=0ea5e9)](https://github.com/Archer-0-1/Patch-Forge/releases)
+[![CI](https://github.com/Archer-0-1/Patch-Forge/actions/workflows/ci.yml/badge.svg)](https://github.com/Archer-0-1/Patch-Forge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-zinc.svg)](LICENSE)
 
+**PatchForge for Steam** updates massive Unreal Engine 5 Steam games like *ARK: Survival Ascended* (`AppID 2399830`) **in-place**, eliminating Steam's 2× staging copy requirement (e.g., ~188–278 GB of temporary SSD copying just to apply a small patch). In real-world ASA updates, **Safe WAL Mode** runs roughly **2–3× faster** than Steam's 2× staging copy, and **Turbo Mode** reaches **10–20× faster** on NVMe SSDs.
+
+> **Download:** **[Get PatchForge for Steam (Windows x64 Installer / Portable)](https://github.com/Archer-0-1/Patch-Forge/releases/latest)**
+>
+> **Enjoying faster updates?** Please leave a **Star** on this repository — real community adoption helps us qualify for free **[SignPath Foundation](https://signpath.org/)** open-source code signing so Windows SmartScreen stops warning on first launch.
+>
 > *Independent, unofficial open-source utility — PatchForge for Steam is not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam.*
 
 ![PatchForge for Steam Pre-Flight Dry Run](docs/screenshot-patcher.png)
@@ -12,7 +21,8 @@
 
 | Feature | Steam Updater | PatchForge |
 |---|---|---|
-| Staging disk overhead for a 500 MB UE5 patch | ~180+ GB duplicate copy | **~550 MB** (diff + 32 MB WAL window) |
+| Real-world UE5 update speed | Baseline (1×) | **~2–3× faster** (Safe WAL) · **~10–20× faster** (Turbo) |
+| Staging disk overhead for a UE5 patch | ~180–278 GB duplicate copy | **~550 MB–4.5 GB** (diff + 32 MB WAL window) |
 | NVMe chunk move pattern | Uncoalesced per-chunk staging | **Extent coalescing** (adjacent shifts merged into sequential runs) |
 | Overlapping chunk cycles | Temp staging files | **RAM scratchpool** (512 MB – 16 GB) + streamed disk fallback |
 | Power-loss / crash safety | Re-validates / re-stages | **Double-buffered WAL (`PFORGE02`)** with SHA-1 window verification |
@@ -109,6 +119,15 @@ To bump versions, run tests, tag, and publish a new release automatically:
 .\scripts\cut-release.ps1 -Version 1.0.3
 ```
 You can also re-run or publish a release manually from the **Actions → Release PatchForge for Steam** tab on GitHub.
+
+---
+
+## Community, Contributing & Security
+
+- **Questions & game compatibility reports:** [GitHub Discussions](https://github.com/Archer-0-1/Patch-Forge/discussions)
+- **Bug reports (with redacted `Save Debug Log`):** [Bug Report Form](https://github.com/Archer-0-1/Patch-Forge/issues/new?template=bug_report.yml)
+- **Contributing guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security policy & vulnerability reporting:** [SECURITY.md](SECURITY.md)
 
 ---
 
