@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-  Bumps version across PatchForge manifests, runs tests, commits, tags, and pushes to trigger an automated GitHub Release.
+  Bumps version across PatchForge workspace manifests, runs tests, commits, tags, and pushes to trigger an automated GitHub Release.
 .PARAMETER Version
-  Semantic version without leading 'v' (e.g. 1.0.1).
+  Semantic version without leading 'v' (e.g. 1.1.0).
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -26,7 +26,7 @@ try {
     $pkgText = [regex]::Replace($pkgText, '("version"\s*:\s*")[^"]+(")', "`${1}$Version`${2}", 1)
     Save-Utf8NoBom $pkgPath $pkgText
 
-    $cargoPath = Join-Path $Root "src-tauri\Cargo.toml"
+    $cargoPath = Join-Path $Root "Cargo.toml"
     $cargoText = [System.IO.File]::ReadAllText($cargoPath, $Utf8NoBom)
     $cargoText = [regex]::Replace($cargoText, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
     Save-Utf8NoBom $cargoPath $cargoText
@@ -44,11 +44,11 @@ try {
     npm install --package-lock-only
     if ($LASTEXITCODE -ne 0) { throw "npm install --package-lock-only failed" }
 
-    cargo test --manifest-path (Join-Path $Root "src-tauri\Cargo.toml")
+    cargo test --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
     $tag = "v$Version"
-    git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json steam-sidecar/SteamSidecar.csproj
+    git add package.json package-lock.json Cargo.toml Cargo.lock src-tauri/tauri.conf.json steam-sidecar/SteamSidecar.csproj
     git commit -m "Release $tag"
     if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
 

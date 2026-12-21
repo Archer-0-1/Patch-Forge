@@ -50,6 +50,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   fast_mode: false,
   custom_libraries: [],
   custom_cache_dir: null,
+  cdn_threads: null,
+  io_window_mb: null,
 };
 
 export default function App() {
@@ -194,7 +196,7 @@ export default function App() {
     try {
       const res = await invoke<{
         version: string;
-        install_kind: "nsis" | "portable";
+        install_kind: string;
         asset_name: string;
         sha256: string;
       }>("install_app_update");
@@ -541,20 +543,26 @@ export default function App() {
     }
   };
 
+  const handleAddLibraryPath = async (rawPath: string) => {
+    const folder = rawPath.trim();
+    if (!folder) return;
+    if (!settings.custom_libraries.some((p) => p.toLowerCase() === folder.toLowerCase())) {
+      await persistSettings({
+        ...settings,
+        custom_libraries: [...settings.custom_libraries, folder],
+      });
+      await refreshSystem();
+      addLog(`Added Steam library: ${folder}`, "success");
+    }
+  };
+
   const handleAddLibrary = async () => {
     try {
       const folder = await invoke<string | null>("pick_folder", {
         title: "Select a Steam Library folder (containing steamapps)",
       });
       if (!folder) return;
-      if (!settings.custom_libraries.some((p) => p.toLowerCase() === folder.toLowerCase())) {
-        await persistSettings({
-          ...settings,
-          custom_libraries: [...settings.custom_libraries, folder],
-        });
-        await refreshSystem();
-        addLog(`Added Steam library: ${folder}`, "success");
-      }
+      await handleAddLibraryPath(folder);
     } catch (err) {
       addLog(`Failed adding library: ${String(err)}`, "error");
     }
@@ -569,15 +577,21 @@ export default function App() {
     addLog(`Removed custom library: ${path}`);
   };
 
+  const handleSetCacheDirPath = async (rawPath: string) => {
+    const folder = rawPath.trim();
+    if (!folder) return;
+    await persistSettings({ ...settings, custom_cache_dir: folder });
+    await refreshSystem();
+    addLog(`Updated chunk cache directory: ${folder}`, "success");
+  };
+
   const handlePickCacheDir = async () => {
     try {
       const folder = await invoke<string | null>("pick_folder", {
         title: "Select Chunk Cache folder (fast SSD recommended)",
       });
       if (!folder) return;
-      await persistSettings({ ...settings, custom_cache_dir: folder });
-      await refreshSystem();
-      addLog(`Updated chunk cache directory: ${folder}`, "success");
+      await handleSetCacheDirPath(folder);
     } catch (err) {
       addLog(`Failed updating cache folder: ${String(err)}`, "error");
     }
@@ -604,6 +618,14 @@ export default function App() {
     Math.max(2048, Math.floor(((systemInfo?.total_ram_mb ?? 16384) * 0.5) / 512) * 512)
   );
 
+  const isLinux = systemInfo?.os === "linux";
+  const tokenStorageLabel =
+    systemInfo?.token_storage === "secret_service"
+      ? "Secret Service Keyring"
+      : systemInfo?.token_storage === "file_0600"
+      ? "0600 Private File"
+      : "Windows DPAPI";
+
   return (
     <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none">
       <HeaderBar
@@ -625,6 +647,7 @@ export default function App() {
           setUpdateDismissed(false);
           setActiveView("settings");
         }}
+        tokenStorageLabel={tokenStorageLabel}
       />
 
       {activeView === "patcher" && (
@@ -681,7 +704,10 @@ export default function App() {
                   </div>
                   <UpdateActions
                     updateInfo={updateInfo}
-                    installKind={systemInfo?.install_kind ?? "nsis"}
+                    installKind={
+                      systemInfo?.install_kind ?? (isLinux ? "linux_package" : "nsis")
+                    }
+                    os={systemInfo?.os}
                     patching={patching}
                     updating={appUpdating}
                     progress={appUpdateProgress}
@@ -749,8 +775,9 @@ export default function App() {
                   className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/45 flex items-center gap-2.5 text-xs text-rose-200"
                 >
                   <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                  SteamSidecar.exe was not found next to PatchForge. Reinstall PatchForge or run
-                  build-release.ps1.
+                  {isLinux
+                    ? "SteamSidecar was not found next to PatchForge. Reinstall PatchForge or run scripts/build-linux.sh."
+                    : "SteamSidecar.exe was not found next to PatchForge. Reinstall PatchForge or run scripts/build-release.ps1."}
                 </div>
               )}
 
@@ -798,7 +825,7 @@ export default function App() {
                             invoke("open_folder", { path: selectedGame.full_install_path })
                           }
                           className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-100 transition"
-                          title="Open game folder in Explorer"
+                          title="Open game folder"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
                           Open
@@ -1012,9 +1039,12 @@ export default function App() {
           steamAccount={steamAccount}
           patching={patching}
           onAddLibrary={handleAddLibrary}
+          onAddLibraryPath={handleAddLibraryPath}
           onRemoveLibrary={handleRemoveLibrary}
           onPickCacheDir={handlePickCacheDir}
+          onSetCacheDirPath={handleSetCacheDirPath}
           onResetCacheDir={handleResetCacheDir}
+          onUpdateSettings={persistSettings}
           onClearCache={handleClearCache}
           onOpenFolder={(path) => invoke("open_folder", { path })}
           onSignOut={handleSignOut}
@@ -1052,6 +1082,7 @@ export default function App() {
         open={loginModalOpen}
         qrUrl={qrUrl}
         loginStatus={loginStatus}
+        tokenStorageHint={tokenStorageLabel}
         onCancel={handleCancelQrLogin}
       />
     </div>

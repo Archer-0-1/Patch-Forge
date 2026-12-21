@@ -1,17 +1,20 @@
 # Dependencies
 node_modules/
 dist/
+/target/
 src-tauri/target/
 src-tauri/gen/schemas/
 
 # .NET Sidecar build artifacts
 steam-sidecar/bin/
 steam-sidecar/obj/
-steam-sidecar/publish-out/
+steam-sidecar/publish-out*/
 
 # Bundled sidecar binaries & release staging
 src-tauri/binaries/*.exe
 src-tauri/binaries/*.pdb
+src-tauri/binaries/SteamSidecar-*
+src-tauri/binaries/patchforge-cli-*
 release-artifacts/
 
 # Logs & OS junk

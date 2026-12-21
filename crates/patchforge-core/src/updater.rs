@@ -1,12 +1,15 @@
+use crate::patcher::is_patching;
+use crate::sidecar::kill_pid;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -29,10 +32,13 @@ static CANCEL_UPDATE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DOWNLOAD_PID: Mutex<Option<u32>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum InstallKind {
     Nsis,
     Portable,
+    AppImage,
+    LinuxPortable,
+    LinuxPackage,
 }
 
 impl InstallKind {
@@ -40,6 +46,9 @@ impl InstallKind {
         match self {
             InstallKind::Nsis => "nsis",
             InstallKind::Portable => "portable",
+            InstallKind::AppImage => "appimage",
+            InstallKind::LinuxPortable => "linux_portable",
+            InstallKind::LinuxPackage => "linux_package",
         }
     }
 }
@@ -61,6 +70,18 @@ pub struct UpdateLaunchResult {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseCheckSummary {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub install_kind: InstallKind,
+    pub auto_update_asset: Option<String>,
+    pub auto_update_supported: bool,
+    pub published_at: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubAssetDto {
     name: String,
@@ -75,6 +96,10 @@ struct GitHubAssetDto {
 struct GitHubReleaseDto {
     tag_name: String,
     #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAssetDto>,
 }
 
@@ -85,13 +110,16 @@ struct UpdateJobConfig {
     install_dir: String,
     exe_path: String,
     sidecar_path: String,
+    cli_path: Option<String>,
     payload_path: String,
     staged_exe_path: Option<String>,
     staged_sidecar_path: Option<String>,
+    staged_cli_path: Option<String>,
     staging_dir: String,
     log_path: String,
     error_notice_path: String,
     target_version: String,
+    relaunch: bool,
 }
 
 struct UpdateSessionGuard;
@@ -131,49 +159,86 @@ pub fn cancel_active_update() {
     }
 }
 
-fn kill_pid(pid: u32) {
+#[cfg(not(windows))]
+fn is_system_bin_dir(dir: &Path) -> bool {
+    let s = dir.to_string_lossy();
+    matches!(
+        s.trim_end_matches('/'),
+        "/usr/bin" | "/bin" | "/usr/local/bin" | "/opt/patchforge" | "/usr/lib/patchforge"
+    )
+}
+
+pub fn detect_install_kind_for_dir_and_env(exe_dir: &Path, appimage_env: Option<&str>) -> InstallKind {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let _ = appimage_env;
+        if exe_dir.join("uninstall.exe").is_file() {
+            InstallKind::Nsis
+        } else {
+            InstallKind::Portable
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+        if appimage_env
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return InstallKind::AppImage;
+        }
+        let has_sibling_sidecar = exe_dir.join("SteamSidecar").is_file()
+            || exe_dir.join("SteamSidecar-x86_64-unknown-linux-gnu").is_file();
+        if has_sibling_sidecar && !is_system_bin_dir(exe_dir) && test_dir_writable(exe_dir).is_ok() {
+            InstallKind::LinuxPortable
+        } else {
+            InstallKind::LinuxPackage
+        }
     }
 }
 
-pub fn detect_install_kind_for_dir(exe_dir: &Path) -> InstallKind {
-    if exe_dir.join("uninstall.exe").is_file() {
-        InstallKind::Nsis
-    } else {
-        InstallKind::Portable
+pub fn resolve_portable_gui_exe_path(install_dir: &Path, current_exe: &Path) -> Option<PathBuf> {
+    let is_cli = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().starts_with("patchforge-cli"))
+        .unwrap_or(false);
+    if !is_cli {
+        return Some(current_exe.to_path_buf());
     }
+    #[cfg(windows)]
+    let candidates = ["PatchForge.exe", "patchforge.exe"];
+    #[cfg(not(windows))]
+    let candidates = ["patchforge", "PatchForge"];
+    candidates
+        .iter()
+        .map(|name| install_dir.join(name))
+        .find(|p| p.is_file())
+}
+
+pub fn detect_install_kind_for_dir(exe_dir: &Path) -> InstallKind {
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    detect_install_kind_for_dir_and_env(exe_dir, appimage_env.as_deref())
 }
 
 pub fn detect_install_kind() -> InstallKind {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(detect_install_kind_for_dir))
-        .unwrap_or(InstallKind::Portable)
+        .unwrap_or(if cfg!(windows) {
+            InstallKind::Portable
+        } else {
+            InstallKind::LinuxPackage
+        })
 }
 
 fn updates_root_dir() -> PathBuf {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("PatchForge")
-        .join("updates");
+    let base = crate::config::app_data_dir().join("updates");
     let _ = std::fs::create_dir_all(&base);
     base
 }
 
 fn update_log_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("PatchForge")
-        .join("update.log")
+    crate::config::app_data_dir().join("update.log")
 }
 
 fn last_error_notice_path() -> PathBuf {
@@ -601,15 +666,67 @@ fn select_asset_for_install<'a>(
             }),
         InstallKind::Portable => assets
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with("-windows-x64-portable.zip"))
+            .find(|a| {
+                a.name
+                    .to_ascii_lowercase()
+                    .ends_with("-windows-x64-portable.zip")
+            })
             .ok_or_else(|| {
-                "Latest GitHub release does not include a Windows portable .zip package.".to_string()
+                "Latest GitHub release does not include a Windows portable .zip package."
+                    .to_string()
             }),
+        InstallKind::AppImage => assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            .ok_or_else(|| {
+                "Latest GitHub release does not include a Linux .AppImage package.".to_string()
+            }),
+        InstallKind::LinuxPortable => assets
+            .iter()
+            .find(|a| {
+                a.name
+                    .to_ascii_lowercase()
+                    .ends_with("-linux-x64-portable.tar.gz")
+            })
+            .ok_or_else(|| {
+                "Latest GitHub release does not include a Linux portable .tar.gz package."
+                    .to_string()
+            }),
+        InstallKind::LinuxPackage => Err(
+            "System package installs (.deb / .rpm) are updated via your package manager or GitHub Releases."
+                .to_string(),
+        ),
     }
 }
 
-fn emit_progress(
-    app: &AppHandle,
+pub fn validate_tar_entry_name(name: &str, mode_char: Option<char>) -> Result<(), String> {
+    if matches!(mode_char, Some('l') | Some('h') | Some('c') | Some('b')) {
+        return Err(format!("Blocked link/device entry in tarball: {}", name));
+    }
+    if name.is_empty() || name.contains('\0') {
+        return Err("Empty or invalid tarball entry.".to_string());
+    }
+    let norm = name.replace('\\', "/");
+    if norm.starts_with('/') {
+        return Err(format!("Absolute tarball entry blocked: {}", name));
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Drive-prefixed tarball entry blocked: {}", name));
+    }
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Tar path traversal blocked: {}", name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_progress<F: FnMut(UpdateProgressEvent)>(
+    on_progress: &mut F,
     phase: &str,
     message: String,
     downloaded_bytes: u64,
@@ -618,23 +735,20 @@ fn emit_progress(
     let percent = total_bytes
         .filter(|t| *t > 0)
         .map(|t| ((downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0));
-    let _ = app.emit(
-        "update-progress",
-        UpdateProgressEvent {
-            phase: phase.to_string(),
-            message,
-            downloaded_bytes,
-            total_bytes,
-            percent,
-        },
-    );
+    on_progress(UpdateProgressEvent {
+        phase: phase.to_string(),
+        message,
+        downloaded_bytes,
+        total_bytes,
+        percent,
+    });
 }
 
 fn test_dir_writable(dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".pf-write-test-{}", std::process::id()));
     std::fs::write(&probe, b"ok").map_err(|e| {
         format!(
-            "Cannot write to install folder ({}): {}. Use Download setup.exe instead.",
+            "Cannot write to install folder ({}): {}. Download the latest release manually instead.",
             dir.display(),
             e
         )
@@ -644,8 +758,7 @@ fn test_dir_writable(dir: &Path) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTPS download via built-in Windows PowerShell 5.1 + .NET HttpClient
-// (zero new Cargo/npm dependencies, strict hop-by-hop redirect allowlist)
+// HTTPS download: Windows PowerShell/.NET HttpClient | Linux hop-by-hop curl
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -822,14 +935,14 @@ where
         "-EncodedCommand",
         &encode_ps_utf16le_base64(DOWNLOAD_PS_COMMAND),
     ])
-        .env("PF_DL_URL", url)
-        .env("PF_DL_OUT", dest)
-        .env("PF_DL_UA", format!("PatchForge/{}", env!("CARGO_PKG_VERSION")))
-        .env("PF_DL_MAX_BYTES", max_bytes.to_string())
-        .env("PF_DL_TIMEOUT_SEC", timeout_sec.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+    .env("PF_DL_URL", url)
+    .env("PF_DL_OUT", dest)
+    .env("PF_DL_UA", format!("PatchForge/{}", env!("CARGO_PKG_VERSION")))
+    .env("PF_DL_MAX_BYTES", max_bytes.to_string())
+    .env("PF_DL_TIMEOUT_SEC", timeout_sec.to_string())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
     if let Some(a) = accept {
         cmd.env("PF_DL_ACCEPT", a);
     } else {
@@ -901,21 +1014,240 @@ where
 
 #[cfg(not(windows))]
 fn download_with_progress<F>(
-    _url: &str,
-    _dest: &Path,
-    _accept: Option<&str>,
-    _max_bytes: u64,
-    _timeout_sec: u32,
-    _on_progress: F,
+    url: &str,
+    dest: &Path,
+    accept: Option<&str>,
+    max_bytes: u64,
+    timeout_sec: u32,
+    mut on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(u64, Option<u64>),
 {
-    Err("In-app auto-update is currently supported on Windows only.".to_string())
+    let mut current_url = url.to_string();
+    validate_download_url(&current_url, false)?;
+
+    let part_path = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("dl")
+    ));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let ua = format!("PatchForge/{}", env!("CARGO_PKG_VERSION"));
+
+    for hop in 0..=8 {
+        if CANCEL_UPDATE.load(AtomicOrdering::SeqCst) {
+            return Err("Update cancelled.".to_string());
+        }
+
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-redirs",
+            "0",
+            "--include",
+            "--max-time",
+            &timeout_sec.to_string(),
+            "-A",
+            &ua,
+        ]);
+        if hop == 0 {
+            if let Some(a) = accept {
+                cmd.args(["-H", &format!("Accept: {}", a)]);
+            }
+        }
+        cmd.arg(&current_url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed starting curl for HTTPS update: {}", e))?;
+
+        if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+            *guard = Some(child.id());
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "curl stdout unavailable.".to_string())?;
+        let stderr = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(se) = stderr {
+                let _ = BufReader::new(se).read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut location: Option<String> = None;
+        let mut content_length: Option<u64> = None;
+
+        // Parse HTTP headers (handle 100 Continue if present)
+        let status_code: u16 = loop {
+            let mut first = true;
+            let mut current_status: u16 = 0;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if first {
+                    first = false;
+                    if let Some(code_str) = trimmed.split_whitespace().nth(1) {
+                        current_status = code_str.parse::<u16>().unwrap_or(0);
+                    }
+                } else if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    if key == "location" {
+                        location = Some(val.to_string());
+                    } else if key == "content-length" {
+                        content_length = val.parse::<u64>().ok();
+                    }
+                }
+            }
+            if current_status != 100 {
+                break current_status;
+            }
+            location = None;
+            content_length = None;
+        };
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+                *guard = None;
+            }
+            let loc = location
+                .ok_or_else(|| format!("Redirect HTTP {} missing Location header.", status_code))?;
+            let next_url = if loc.starts_with('/') {
+                let rest = current_url.strip_prefix("https://").unwrap_or("");
+                let host = rest.split('/').next().unwrap_or("");
+                format!("https://{}{}", host, loc)
+            } else {
+                loc
+            };
+            validate_download_url(&next_url, true)?;
+            current_url = next_url;
+            continue;
+        }
+
+        if !(200..300).contains(&status_code) {
+            let _ = child.wait();
+            let err_text = stderr_handle.join().unwrap_or_default();
+            if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+                *guard = None;
+            }
+            return Err(if status_code == 0 && !err_text.trim().is_empty() {
+                format!("Download failed: {}", err_text.trim())
+            } else {
+                format!("HTTP {} while downloading update.", status_code)
+            });
+        }
+
+        if let Some(total) = content_length {
+            if total > max_bytes {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+                    *guard = None;
+                }
+                return Err(format!(
+                    "Download exceeds maximum allowed size ({} bytes).",
+                    total
+                ));
+            }
+        }
+
+        let _ = std::fs::remove_file(&part_path);
+        let mut out = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done = 0u64;
+        let started = std::time::Instant::now();
+        let mut last_emit_ms = 0u128;
+
+        loop {
+            if CANCEL_UPDATE.load(AtomicOrdering::SeqCst) {
+                let _ = child.kill();
+                break;
+            }
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            done = done.saturating_add(n as u64);
+            if done > max_bytes {
+                let _ = child.kill();
+                drop(out);
+                let _ = std::fs::remove_file(&part_path);
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+                    *guard = None;
+                }
+                return Err(format!(
+                    "Download exceeded maximum allowed size ({} bytes).",
+                    max_bytes
+                ));
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            let now_ms = started.elapsed().as_millis();
+            if now_ms.saturating_sub(last_emit_ms) >= 150 {
+                last_emit_ms = now_ms;
+                on_progress(done, content_length);
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        drop(out);
+        on_progress(done, content_length.or(Some(done)));
+
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        if let Ok(mut guard) = ACTIVE_DOWNLOAD_PID.lock() {
+            *guard = None;
+        }
+
+        if CANCEL_UPDATE.load(AtomicOrdering::SeqCst) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err("Update cancelled.".to_string());
+        }
+
+        if !status.success() {
+            let _ = std::fs::remove_file(&part_path);
+            let msg = stderr_text.trim();
+            return Err(if msg.is_empty() {
+                format!("curl download failed (exit {:?}).", status.code())
+            } else {
+                format!("curl download failed: {}", msg)
+            });
+        }
+
+        let _ = std::fs::remove_file(dest);
+        std::fs::rename(&part_path, dest).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    Err("Too many redirects while downloading update.".to_string())
 }
 
 // ---------------------------------------------------------------------------
-// Portable ZIP extraction with Zip Slip protection (built-in .NET ZipFile)
+// Portable archive extraction (Windows ZipFile | Linux Tar-Slip-checked tar)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -966,7 +1298,10 @@ try {
 "#;
 
 #[cfg(windows)]
-fn extract_portable_zip(zip_path: &Path, dest_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn extract_portable_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
     let out = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -993,21 +1328,23 @@ fn extract_portable_zip(zip_path: &Path, dest_dir: &Path) -> Result<(PathBuf, Pa
         .collect();
 
     let find_ci = |target_name: &str| -> Option<PathBuf> {
-        entries.iter().find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.eq_ignore_ascii_case(target_name))
-                    .unwrap_or(false)
-        }).cloned()
+        entries
+            .iter()
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case(target_name))
+                        .unwrap_or(false)
+            })
+            .cloned()
     };
 
-    let exe = find_ci("PatchForge.exe").ok_or_else(|| {
-        "Portable update archive is missing PatchForge.exe.".to_string()
-    })?;
-    let sidecar = find_ci("SteamSidecar.exe").ok_or_else(|| {
-        "Portable update archive is missing SteamSidecar.exe.".to_string()
-    })?;
+    let exe = find_ci("PatchForge.exe")
+        .ok_or_else(|| "Portable update archive is missing PatchForge.exe.".to_string())?;
+    let sidecar = find_ci("SteamSidecar.exe")
+        .ok_or_else(|| "Portable update archive is missing SteamSidecar.exe.".to_string())?;
+    let cli = find_ci("patchforge-cli.exe");
 
     if std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0) < 100 * 1024
         || std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) < 100 * 1024
@@ -1015,18 +1352,100 @@ fn extract_portable_zip(zip_path: &Path, dest_dir: &Path) -> Result<(PathBuf, Pa
         return Err("Extracted update binaries are unexpectedly small.".to_string());
     }
 
-    Ok((exe, sidecar))
+    Ok((exe, sidecar, cli))
 }
 
 #[cfg(not(windows))]
-fn extract_portable_zip(_zip_path: &Path, _dest_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    Err("Portable ZIP update extraction is currently supported on Windows only.".to_string())
+fn extract_linux_portable_tarball(
+    tarball_path: &Path,
+    dest_dir: &Path,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Step 1: List with modes to reject symlinks/hardlinks/devices/traversal BEFORE extraction
+    let list_out = Command::new("tar")
+        .arg("-tvzf")
+        .arg(tarball_path)
+        .output()
+        .map_err(|e| format!("Failed inspecting update tarball with tar: {}", e))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "Failed reading update tarball: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mode_char = trimmed.chars().next();
+        // `tar -tvzf` puts the entry name after the 5th whitespace-separated metadata field
+        let parts: Vec<&str> = trimmed.splitn(6, char::is_whitespace).collect();
+        let raw_name = parts.last().copied().unwrap_or("").trim();
+        let entry_name = raw_name.split(" -> ").next().unwrap_or(raw_name).trim();
+        validate_tar_entry_name(entry_name, mode_char)?;
+    }
+
+    let _ = std::fs::remove_dir_all(dest_dir);
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+
+    let ext_out = Command::new("tar")
+        .arg("-xzf")
+        .arg(tarball_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .args(["--no-same-owner", "--no-same-permissions"])
+        .output()
+        .map_err(|e| format!("Failed extracting update tarball: {}", e))?;
+    if !ext_out.status.success() {
+        return Err(format!(
+            "Failed extracting update tarball: {}",
+            String::from_utf8_lossy(&ext_out.stderr).trim()
+        ));
+    }
+
+    let exe = dest_dir.join("patchforge");
+    let sidecar = dest_dir.join("SteamSidecar");
+    let cli = dest_dir.join("patchforge-cli");
+
+    if !exe.is_file() {
+        return Err("Linux portable archive is missing patchforge binary.".to_string());
+    }
+    if !sidecar.is_file() {
+        return Err("Linux portable archive is missing SteamSidecar binary.".to_string());
+    }
+    if std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0) < 100 * 1024
+        || std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) < 100 * 1024
+    {
+        return Err("Extracted update binaries are unexpectedly small.".to_string());
+    }
+
+    for bin in [&exe, &sidecar] {
+        let mut p = std::fs::metadata(bin).map_err(|e| e.to_string())?.permissions();
+        p.set_mode(0o755);
+        let _ = std::fs::set_permissions(bin, p);
+    }
+    let cli_opt = if cli.is_file() {
+        if let Ok(m) = std::fs::metadata(&cli) {
+            let mut p = m.permissions();
+            p.set_mode(0o755);
+            let _ = std::fs::set_permissions(&cli, p);
+        }
+        Some(cli)
+    } else {
+        None
+    };
+
+    Ok((exe, sidecar, cli_opt))
 }
 
 // ---------------------------------------------------------------------------
-// Detached restart-and-patch PowerShell helper script
+// Detached restart-and-patch scripts (Windows PS1 | Linux POSIX sh with LF)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 const APPLY_UPDATE_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -1091,6 +1510,7 @@ function Wait-ParentExit {
 }
 
 function Relaunch-App {
+    if (-not $job.relaunch) { return }
     $target = $job.exe_path
     if (-not (Test-Path -LiteralPath $target)) {
         $fallback = Join-Path $job.install_dir 'patchforge.exe'
@@ -1123,13 +1543,15 @@ try {
             Write-UpdateLog "NSIS update to v$($job.target_version) completed successfully."
         }
     } elseif ($job.mode -eq 'portable') {
-        $exeBak = "$($job.exe_path).pf-bak"
+        $exeBak = if ($job.exe_path) { "$($job.exe_path).pf-bak" } else { $null }
         $sidecarBak = "$($job.sidecar_path).pf-bak"
-        $hadExe = Test-Path -LiteralPath $job.exe_path
+        $cliBak = if ($job.cli_path) { "$($job.cli_path).pf-bak" } else { $null }
+        $hadExe = ($job.exe_path -and (Test-Path -LiteralPath $job.exe_path))
         $hadSidecar = Test-Path -LiteralPath $job.sidecar_path
+        $hadCli = ($job.cli_path -and (Test-Path -LiteralPath $job.cli_path))
 
         try {
-            if ($hadExe) {
+            if ($hadExe -and $exeBak) {
                 if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force }
                 Copy-Item -LiteralPath $job.exe_path -Destination $exeBak -Force
             }
@@ -1137,24 +1559,38 @@ try {
                 if (Test-Path -LiteralPath $sidecarBak) { Remove-Item -LiteralPath $sidecarBak -Force }
                 Copy-Item -LiteralPath $job.sidecar_path -Destination $sidecarBak -Force
             }
+            if ($hadCli -and $cliBak) {
+                if (Test-Path -LiteralPath $cliBak) { Remove-Item -LiteralPath $cliBak -Force }
+                Copy-Item -LiteralPath $job.cli_path -Destination $cliBak -Force
+            }
 
-            Copy-WithRetry -Src $job.staged_exe_path -Dst $job.exe_path
+            if ($job.staged_exe_path -and $job.exe_path) {
+                Copy-WithRetry -Src $job.staged_exe_path -Dst $job.exe_path
+            }
             Copy-WithRetry -Src $job.staged_sidecar_path -Dst $job.sidecar_path
+            if ($job.staged_cli_path -and $job.cli_path) {
+                Copy-WithRetry -Src $job.staged_cli_path -Dst $job.cli_path
+            }
 
-            if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
+            if ($exeBak -and (Test-Path -LiteralPath $exeBak)) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
             if (Test-Path -LiteralPath $sidecarBak) { Remove-Item -LiteralPath $sidecarBak -Force -ErrorAction SilentlyContinue }
+            if ($cliBak -and (Test-Path -LiteralPath $cliBak)) { Remove-Item -LiteralPath $cliBak -Force -ErrorAction SilentlyContinue }
             Clear-ErrorNotice
             Write-UpdateLog "Portable update to v$($job.target_version) completed successfully."
         } catch {
             $copyErr = $_.Exception.Message
             Write-UpdateLog "ERROR: Portable copy failed ($copyErr). Attempting rollback."
-            if ($hadExe -and (Test-Path -LiteralPath $exeBak)) {
+            if ($hadExe -and $exeBak -and $job.exe_path -and (Test-Path -LiteralPath $exeBak)) {
                 Copy-Item -LiteralPath $exeBak -Destination $job.exe_path -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue
             }
             if ($hadSidecar -and (Test-Path -LiteralPath $sidecarBak)) {
                 Copy-Item -LiteralPath $sidecarBak -Destination $job.sidecar_path -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath $sidecarBak -Force -ErrorAction SilentlyContinue
+            }
+            if ($hadCli -and $cliBak -and (Test-Path -LiteralPath $cliBak)) {
+                Copy-Item -LiteralPath $cliBak -Destination $job.cli_path -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $cliBak -Force -ErrorAction SilentlyContinue
             }
             Write-ErrorNotice "Portable auto-update to v$($job.target_version) failed and rolled back: $copyErr"
         }
@@ -1169,6 +1605,97 @@ try {
     Relaunch-App
 }
 "#;
+
+#[cfg(not(windows))]
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(not(windows))]
+fn build_linux_apply_script(job: &UpdateJobConfig) -> String {
+    // Strictly LF line endings for POSIX /bin/sh
+    let mut s = String::new();
+    s.push_str("#!/bin/sh\n");
+    s.push_str("set -eu\n");
+    s.push_str(&format!("MODE={}\n", sh_quote(&job.mode)));
+    s.push_str(&format!("PARENT_PID={}\n", job.pid));
+    s.push_str(&format!("EXE_PATH={}\n", sh_quote(&job.exe_path)));
+    s.push_str(&format!("SIDECAR_PATH={}\n", sh_quote(&job.sidecar_path)));
+    s.push_str(&format!("CLI_PATH={}\n", sh_quote(job.cli_path.as_deref().unwrap_or(""))));
+    s.push_str(&format!("PAYLOAD_PATH={}\n", sh_quote(&job.payload_path)));
+    s.push_str(&format!("STAGED_EXE={}\n", sh_quote(job.staged_exe_path.as_deref().unwrap_or(""))));
+    s.push_str(&format!("STAGED_SIDECAR={}\n", sh_quote(job.staged_sidecar_path.as_deref().unwrap_or(""))));
+    s.push_str(&format!("STAGED_CLI={}\n", sh_quote(job.staged_cli_path.as_deref().unwrap_or(""))));
+    s.push_str(&format!("LOG_PATH={}\n", sh_quote(&job.log_path)));
+    s.push_str(&format!("ERR_PATH={}\n", sh_quote(&job.error_notice_path)));
+    s.push_str(&format!("TARGET_VER={}\n", sh_quote(&job.target_version)));
+    s.push_str(&format!("RELAUNCH={}\n", if job.relaunch { "1" } else { "0" }));
+    s.push_str(
+        "log() { mkdir -p \"$(dirname \"$LOG_PATH\")\"; printf '[%s] %s\\n' \"$(date -u '+%Y-%m-%d %H:%M:%SZ')\" \"$1\" >> \"$LOG_PATH\"; }\n\
+err_notice() { mkdir -p \"$(dirname \"$ERR_PATH\")\"; printf '%s\\n' \"$1\" > \"$ERR_PATH\"; }\n\
+i=0\n\
+while [ \"$i\" -lt 225 ]; do\n\
+  if ! kill -0 \"$PARENT_PID\" 2>/dev/null; then break; fi\n\
+  sleep 0.2\n\
+  i=$((i + 1))\n\
+done\n\
+sleep 0.4\n\
+log \"Starting $MODE update to v$TARGET_VER\"\n\
+if [ \"$MODE\" = 'appimage' ]; then\n\
+  BAK=\"${EXE_PATH}.pf-bak\"\n\
+  rm -f \"$BAK\"\n\
+  cp -f \"$EXE_PATH\" \"$BAK\" || true\n\
+  chmod 0755 \"$PAYLOAD_PATH\"\n\
+  if mv -f \"$PAYLOAD_PATH\" \"$EXE_PATH\"; then\n\
+    rm -f \"$BAK\" \"$ERR_PATH\"\n\
+    log \"AppImage update to v$TARGET_VER completed.\"\n\
+  else\n\
+    [ -f \"$BAK\" ] && mv -f \"$BAK\" \"$EXE_PATH\" || true\n\
+    err_notice \"AppImage auto-update to v$TARGET_VER failed and rolled back.\"\n\
+    log \"ERROR: AppImage swap failed.\"\n\
+  fi\n\
+elif [ \"$MODE\" = 'linux_portable' ]; then\n\
+  EXE_BAK=\"\"\n\
+  if [ -n \"$EXE_PATH\" ]; then\n\
+    EXE_BAK=\"${EXE_PATH}.pf-bak\"\n\
+    [ -f \"$EXE_PATH\" ] && cp -f \"$EXE_PATH\" \"$EXE_BAK\" || true\n\
+  fi\n\
+  SC_BAK=\"${SIDECAR_PATH}.pf-bak\"\n\
+  [ -f \"$SIDECAR_PATH\" ] && cp -f \"$SIDECAR_PATH\" \"$SC_BAK\" || true\n\
+  CLI_BAK=\"\"\n\
+  if [ -n \"$CLI_PATH\" ] && [ -f \"$CLI_PATH\" ]; then\n\
+    CLI_BAK=\"${CLI_PATH}.pf-bak\"\n\
+    cp -f \"$CLI_PATH\" \"$CLI_BAK\" || true\n\
+  fi\n\
+  OK=1\n\
+  if [ -n \"$STAGED_EXE\" ] && [ -n \"$EXE_PATH\" ]; then\n\
+    cp -f \"$STAGED_EXE\" \"$EXE_PATH\" && chmod 0755 \"$EXE_PATH\" || OK=0\n\
+  fi\n\
+  if [ \"$OK\" = '1' ]; then\n\
+    cp -f \"$STAGED_SIDECAR\" \"$SIDECAR_PATH\" && chmod 0755 \"$SIDECAR_PATH\" || OK=0\n\
+  fi\n\
+  if [ \"$OK\" = '1' ] && [ -n \"$STAGED_CLI\" ] && [ -n \"$CLI_PATH\" ]; then\n\
+    cp -f \"$STAGED_CLI\" \"$CLI_PATH\" && chmod 0755 \"$CLI_PATH\" || OK=0\n\
+  fi\n\
+  if [ \"$OK\" = '1' ]; then\n\
+    [ -n \"$EXE_BAK\" ] && rm -f \"$EXE_BAK\" || true\n\
+    rm -f \"$SC_BAK\" \"$ERR_PATH\"\n\
+    [ -n \"$CLI_BAK\" ] && rm -f \"$CLI_BAK\" || true\n\
+    log \"Linux portable update to v$TARGET_VER completed.\"\n\
+  else\n\
+    [ -n \"$EXE_BAK\" ] && [ -f \"$EXE_BAK\" ] && mv -f \"$EXE_BAK\" \"$EXE_PATH\" || true\n\
+    [ -f \"$SC_BAK\" ] && mv -f \"$SC_BAK\" \"$SIDECAR_PATH\" || true\n\
+    [ -n \"$CLI_BAK\" ] && [ -f \"$CLI_BAK\" ] && mv -f \"$CLI_BAK\" \"$CLI_PATH\" || true\n\
+    err_notice \"Linux portable auto-update to v$TARGET_VER failed and rolled back.\"\n\
+    log \"ERROR: Linux portable swap failed.\"\n\
+  fi\n\
+fi\n\
+if [ \"$RELAUNCH\" = '1' ] && [ -x \"$EXE_PATH\" ]; then\n\
+  nohup \"$EXE_PATH\" >/dev/null 2>&1 &\n\
+fi\n",
+    );
+    s
+}
 
 #[cfg(windows)]
 fn spawn_detached_updater(script_path: &Path) -> Result<(), String> {
@@ -1192,15 +1719,94 @@ fn spawn_detached_updater(script_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn spawn_detached_updater(_script_path: &Path) -> Result<(), String> {
-    Err("Detached updater is currently supported on Windows only.".to_string())
+fn spawn_detached_updater(script_path: &Path) -> Result<(), String> {
+    Command::new("nohup")
+        .arg("/bin/sh")
+        .arg(script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed launching Linux restart-and-patch helper: {}", e))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Public entry point called from lib.rs Tauri command
+// Public entry points for GUI and CLI
 // ---------------------------------------------------------------------------
 
-pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
+pub fn check_latest_release_core() -> Result<ReleaseCheckSummary, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let staging_dir = updates_root_dir().join(format!("check-{}-{}", std::process::id(), stamp));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+    let release_json_path = staging_dir.join("release.json");
+
+    let fetch_res = (|| -> Result<ReleaseCheckSummary, String> {
+        download_with_progress(
+            GITHUB_RELEASES_API,
+            &release_json_path,
+            Some("application/vnd.github+json"),
+            MAX_METADATA_BYTES,
+            30,
+            |_, _| {},
+        )?;
+        let text = std::fs::read_to_string(&release_json_path)
+            .map_err(|e| format!("Failed reading release metadata: {}", e))?;
+        let release: GitHubReleaseDto = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid GitHub release metadata: {}", e))?;
+
+        let latest_version = release
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let update_available = compare_semver(&latest_version, &current_version)? == Ordering::Greater;
+        let install_kind = detect_install_kind();
+        let auto_asset = select_asset_for_install(&release.assets, install_kind)
+            .ok()
+            .map(|a| a.name.clone());
+        let has_sums = release
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+        let release_url = release
+            .html_url
+            .filter(|u| u.starts_with("https://github.com/Archer-0-1/Patch-Forge/"))
+            .unwrap_or_else(|| {
+                "https://github.com/Archer-0-1/Patch-Forge/releases/latest".to_string()
+            });
+
+        Ok(ReleaseCheckSummary {
+            current_version,
+            latest_version,
+            update_available,
+            release_url,
+            install_kind,
+            auto_update_supported: auto_asset.is_some()
+                && has_sums
+                && install_kind != InstallKind::LinuxPackage,
+            auto_update_asset: auto_asset,
+            published_at: release.published_at,
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    fetch_res
+}
+
+pub fn run_self_update<F, E>(
+    relaunch: bool,
+    mut on_progress: F,
+    on_exit_ready: E,
+) -> Result<UpdateLaunchResult, String>
+where
+    F: FnMut(UpdateProgressEvent),
+    E: FnOnce(),
+{
     let _guard = UpdateSessionGuard::try_acquire()?;
 
     let current_exe = strip_verbatim_prefix(
@@ -1217,15 +1823,34 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         let norm = install_dir.to_string_lossy().to_ascii_lowercase();
         if norm.ends_with(r"\target\debug") || norm.ends_with("/target/debug") {
             return Err(
-                "In-app auto-update is disabled for local debug builds. Use Download setup.exe instead."
+                "In-app auto-update is disabled for local debug builds. Download the latest release manually instead."
                     .to_string(),
             );
         }
     }
 
-    let install_kind = detect_install_kind_for_dir(&install_dir);
-    if install_kind == InstallKind::Portable {
-        test_dir_writable(&install_dir)?;
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    let install_kind = detect_install_kind_for_dir_and_env(&install_dir, appimage_env.as_deref());
+
+    let effective_exe_path = if install_kind == InstallKind::AppImage {
+        let p = PathBuf::from(appimage_env.clone().unwrap_or_default());
+        let parent = p
+            .parent()
+            .ok_or_else(|| "Could not determine AppImage directory.".to_string())?;
+        test_dir_writable(parent)?;
+        p
+    } else {
+        if matches!(install_kind, InstallKind::Portable | InstallKind::LinuxPortable) {
+            test_dir_writable(&install_dir)?;
+        }
+        current_exe.clone()
+    };
+
+    if install_kind == InstallKind::LinuxPackage {
+        return Err(
+            "System package installs (.deb / .rpm) cannot overwrite themselves in-place. Download the new package from GitHub Releases."
+                .to_string(),
+        );
     }
 
     let stamp = SystemTime::now()
@@ -1239,7 +1864,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
 
     let result = (|| -> Result<(UpdateLaunchResult, PathBuf), String> {
         emit_progress(
-            &app,
+            &mut on_progress,
             "checking",
             "Fetching latest release metadata from GitHub...".to_string(),
             0,
@@ -1288,7 +1913,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         validate_download_url(&sums_asset.browser_download_url, false)?;
 
         emit_progress(
-            &app,
+            &mut on_progress,
             "checking",
             format!("Fetching SHA256SUMS.txt for v{}...", latest_version),
             0,
@@ -1315,7 +1940,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
             None
         };
         emit_progress(
-            &app,
+            &mut on_progress,
             "downloading",
             format!("Downloading {}...", asset.name),
             0,
@@ -1329,7 +1954,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
             300,
             |done, total| {
                 emit_progress(
-                    &app,
+                    &mut on_progress,
                     "downloading",
                     format!("Downloading {}...", asset.name),
                     done,
@@ -1354,7 +1979,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         }
 
         emit_progress(
-            &app,
+            &mut on_progress,
             "verifying",
             "Verifying SHA-256 checksum against SHA256SUMS.txt...".to_string(),
             actual_size,
@@ -1369,40 +1994,94 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
             );
         }
 
-        let (staged_exe_path, staged_sidecar_path) = if install_kind == InstallKind::Portable {
-            emit_progress(
-                &app,
-                "preparing",
-                "Extracting verified portable package...".to_string(),
-                actual_size,
-                Some(actual_size),
-            );
-            let extract_dir = staging_dir.join("extracted");
-            let (exe, sidecar) = extract_portable_zip(&payload_path, &extract_dir)?;
-            (
-                Some(exe.to_string_lossy().to_string()),
-                Some(sidecar.to_string_lossy().to_string()),
-            )
-        } else {
-            (None, None)
+        let (staged_exe_path, staged_sidecar_path, staged_cli_path) = match install_kind {
+            #[cfg(windows)]
+            InstallKind::Portable => {
+                emit_progress(
+                    &mut on_progress,
+                    "preparing",
+                    "Extracting verified portable package...".to_string(),
+                    actual_size,
+                    Some(actual_size),
+                );
+                let extract_dir = staging_dir.join("extracted");
+                let (exe, sidecar, cli) = extract_portable_zip(&payload_path, &extract_dir)?;
+                (
+                    Some(exe.to_string_lossy().to_string()),
+                    Some(sidecar.to_string_lossy().to_string()),
+                    cli.map(|p| p.to_string_lossy().to_string()),
+                )
+            }
+            #[cfg(not(windows))]
+            InstallKind::LinuxPortable => {
+                emit_progress(
+                    &mut on_progress,
+                    "preparing",
+                    "Extracting verified Linux portable archive...".to_string(),
+                    actual_size,
+                    Some(actual_size),
+                );
+                let extract_dir = staging_dir.join("extracted");
+                let (exe, sidecar, cli) =
+                    extract_linux_portable_tarball(&payload_path, &extract_dir)?;
+                (
+                    Some(exe.to_string_lossy().to_string()),
+                    Some(sidecar.to_string_lossy().to_string()),
+                    cli.map(|p| p.to_string_lossy().to_string()),
+                )
+            }
+            _ => (None, None, None),
         };
 
+        let (job_exe_path, staged_exe_path) =
+            if matches!(install_kind, InstallKind::Portable | InstallKind::LinuxPortable) {
+                let portable_gui_exe = resolve_portable_gui_exe_path(&install_dir, &current_exe);
+                let job_exe = portable_gui_exe
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let staged_exe = if portable_gui_exe.is_some() {
+                    staged_exe_path
+                } else {
+                    None
+                };
+                (job_exe, staged_exe)
+            } else {
+                (
+                    effective_exe_path.to_string_lossy().to_string(),
+                    staged_exe_path,
+                )
+            };
+
+        let sidecar_name = if cfg!(windows) {
+            "SteamSidecar.exe"
+        } else {
+            "SteamSidecar"
+        };
+        let cli_name = if cfg!(windows) {
+            "patchforge-cli.exe"
+        } else {
+            "patchforge-cli"
+        };
         let job = UpdateJobConfig {
             mode: install_kind.as_str().to_string(),
             pid: std::process::id(),
             install_dir: install_dir.to_string_lossy().to_string(),
-            exe_path: current_exe.to_string_lossy().to_string(),
+            exe_path: job_exe_path,
             sidecar_path: install_dir
-                .join("SteamSidecar.exe")
+                .join(sidecar_name)
                 .to_string_lossy()
                 .to_string(),
+            cli_path: Some(install_dir.join(cli_name).to_string_lossy().to_string()),
             payload_path: payload_path.to_string_lossy().to_string(),
             staged_exe_path,
             staged_sidecar_path,
+            staged_cli_path,
             staging_dir: staging_dir.to_string_lossy().to_string(),
             log_path: update_log_path().to_string_lossy().to_string(),
             error_notice_path: last_error_notice_path().to_string_lossy().to_string(),
             target_version: latest_version.clone(),
+            relaunch,
         };
 
         let job_path = staging_dir.join("update-job.json");
@@ -1410,12 +2089,28 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         let mut jf = std::fs::File::create(&job_path).map_err(|e| e.to_string())?;
         jf.write_all(job_json.as_bytes()).map_err(|e| e.to_string())?;
 
-        let script_path = staging_dir.join("apply-update.ps1");
-        std::fs::write(&script_path, APPLY_UPDATE_PS_SCRIPT.as_bytes())
-            .map_err(|e| format!("Failed writing update helper script: {}", e))?;
+        #[cfg(windows)]
+        let script_path = {
+            let p = staging_dir.join("apply-update.ps1");
+            std::fs::write(&p, APPLY_UPDATE_PS_SCRIPT.as_bytes())
+                .map_err(|e| format!("Failed writing update helper script: {}", e))?;
+            p
+        };
+
+        #[cfg(not(windows))]
+        let script_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = staging_dir.join("apply-update.sh");
+            std::fs::write(&p, build_linux_apply_script(&job).as_bytes())
+                .map_err(|e| format!("Failed writing Linux update helper script: {}", e))?;
+            let mut perms = std::fs::metadata(&p).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&p, perms);
+            p
+        };
 
         emit_progress(
-            &app,
+            &mut on_progress,
             "restarting",
             format!(
                 "Verified v{} — restarting PatchForge to apply update...",
@@ -1449,7 +2144,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         return Err("Update cancelled.".to_string());
     }
 
-    if crate::IS_PATCHING.load(AtomicOrdering::SeqCst) {
+    if is_patching() {
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err("Cannot restart while a game patch is in progress.".to_string());
     }
@@ -1458,12 +2153,7 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
         let _ = std::fs::remove_dir_all(&staging_dir);
     })?;
 
-    // Give the UI a brief moment to render the "Restarting..." state before exiting cleanly.
-    let exit_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(350));
-        exit_handle.exit(0);
-    });
+    on_exit_ready();
 
     Ok(launch_result)
 }
@@ -1471,10 +2161,10 @@ pub fn run_in_app_update(app: AppHandle) -> Result<UpdateLaunchResult, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_stale_staging_dirs_in, compare_semver, detect_install_kind_for_dir,
+        cleanup_stale_staging_dirs_in, compare_semver, detect_install_kind_for_dir_and_env,
         parse_sha256sums, resolve_expected_sha256, select_asset_for_install, sha256_bytes_hex,
         sha256_file_hex, strip_verbatim_prefix, validate_asset_filename, validate_download_url,
-        GitHubAssetDto, InstallKind,
+        validate_tar_entry_name, GitHubAssetDto, InstallKind,
     };
     use std::cmp::Ordering;
     use std::path::Path;
@@ -1613,9 +2303,34 @@ mod tests {
     #[test]
     fn install_kind_and_asset_selection_match_layout() {
         let dir = tempdir().unwrap();
-        assert_eq!(detect_install_kind_for_dir(dir.path()), InstallKind::Portable);
-        std::fs::write(dir.path().join("uninstall.exe"), b"uninst").unwrap();
-        assert_eq!(detect_install_kind_for_dir(dir.path()), InstallKind::Nsis);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                detect_install_kind_for_dir_and_env(dir.path(), None),
+                InstallKind::Portable
+            );
+            std::fs::write(dir.path().join("uninstall.exe"), b"uninst").unwrap();
+            assert_eq!(
+                detect_install_kind_for_dir_and_env(dir.path(), None),
+                InstallKind::Nsis
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                detect_install_kind_for_dir_and_env(dir.path(), Some("/tmp/PatchForge.AppImage")),
+                InstallKind::AppImage
+            );
+            assert_eq!(
+                detect_install_kind_for_dir_and_env(Path::new("/usr/bin"), None),
+                InstallKind::LinuxPackage
+            );
+            std::fs::write(dir.path().join("SteamSidecar"), b"sc").unwrap();
+            assert_eq!(
+                detect_install_kind_for_dir_and_env(dir.path(), None),
+                InstallKind::LinuxPortable
+            );
+        }
 
         let assets = vec![
             GitHubAssetDto {
@@ -1628,6 +2343,18 @@ mod tests {
                 name: "PatchForge-v1.0.4-windows-x64-portable.zip".into(),
                 browser_download_url: "https://github.com/Archer-0-1/Patch-Forge/releases/download/v1.0.4/PatchForge-v1.0.4-windows-x64-portable.zip".into(),
                 size: 36_000_000,
+                digest: None,
+            },
+            GitHubAssetDto {
+                name: "PatchForge_1.0.4_amd64.AppImage".into(),
+                browser_download_url: "https://github.com/Archer-0-1/Patch-Forge/releases/download/v1.0.4/PatchForge_1.0.4_amd64.AppImage".into(),
+                size: 90_000_000,
+                digest: None,
+            },
+            GitHubAssetDto {
+                name: "PatchForge-v1.0.4-linux-x64-portable.tar.gz".into(),
+                browser_download_url: "https://github.com/Archer-0-1/Patch-Forge/releases/download/v1.0.4/PatchForge-v1.0.4-linux-x64-portable.tar.gz".into(),
+                size: 40_000_000,
                 digest: None,
             },
         ];
@@ -1644,6 +2371,30 @@ mod tests {
                 .name,
             "PatchForge-v1.0.4-windows-x64-portable.zip"
         );
+        assert_eq!(
+            select_asset_for_install(&assets, InstallKind::AppImage)
+                .unwrap()
+                .name,
+            "PatchForge_1.0.4_amd64.AppImage"
+        );
+        assert_eq!(
+            select_asset_for_install(&assets, InstallKind::LinuxPortable)
+                .unwrap()
+                .name,
+            "PatchForge-v1.0.4-linux-x64-portable.tar.gz"
+        );
+        assert!(select_asset_for_install(&assets, InstallKind::LinuxPackage).is_err());
+    }
+
+    #[test]
+    fn tar_entry_validation_blocks_slip_links_and_absolute_paths() {
+        assert!(validate_tar_entry_name("patchforge", Some('-')).is_ok());
+        assert!(validate_tar_entry_name("./SteamSidecar", Some('-')).is_ok());
+        assert!(validate_tar_entry_name("../evil", Some('-')).is_err());
+        assert!(validate_tar_entry_name("/etc/passwd", Some('-')).is_err());
+        assert!(validate_tar_entry_name("link", Some('l')).is_err());
+        assert!(validate_tar_entry_name("hard", Some('h')).is_err());
+        assert!(validate_tar_entry_name(r"C:\bad.exe", Some('-')).is_err());
     }
 
     #[test]
@@ -1720,9 +2471,10 @@ $z2.Dispose(); $fs2.Dispose()
         assert!(status.success());
 
         let good_out = dir.path().join("good_out");
-        let (exe, sidecar) = extract_portable_zip(&good_zip, &good_out).unwrap();
+        let (exe, sidecar, cli) = extract_portable_zip(&good_zip, &good_out).unwrap();
         assert!(exe.is_file());
         assert!(sidecar.is_file());
+        assert!(cli.is_none());
         assert_eq!(std::fs::metadata(&exe).unwrap().len(), 128 * 1024);
 
         let bad_out = dir.path().join("bad_out");
@@ -1733,5 +2485,50 @@ $z2.Dispose(); $fs2.Dispose()
             err
         );
         assert!(!dir.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn portable_gui_exe_resolution_distinguishes_gui_and_standalone_cli() {
+        use super::resolve_portable_gui_exe_path;
+
+        let combo_dir = tempdir().unwrap();
+        let gui_name = if cfg!(windows) {
+            "PatchForge.exe"
+        } else {
+            "patchforge"
+        };
+        let cli_name = if cfg!(windows) {
+            "patchforge-cli.exe"
+        } else {
+            "patchforge-cli"
+        };
+        let gui_path = combo_dir.path().join(gui_name);
+        let cli_path = combo_dir.path().join(cli_name);
+        std::fs::write(&gui_path, b"gui").unwrap();
+        std::fs::write(&cli_path, b"cli").unwrap();
+
+        assert_eq!(
+            resolve_portable_gui_exe_path(combo_dir.path(), &gui_path),
+            Some(gui_path.clone())
+        );
+        assert_eq!(
+            resolve_portable_gui_exe_path(combo_dir.path(), &cli_path),
+            Some(gui_path)
+        );
+
+        let cli_only_dir = tempdir().unwrap();
+        let standalone_cli = cli_only_dir.path().join(cli_name);
+        let sidecar_name = if cfg!(windows) {
+            "SteamSidecar.exe"
+        } else {
+            "SteamSidecar"
+        };
+        std::fs::write(&standalone_cli, b"cli").unwrap();
+        std::fs::write(cli_only_dir.path().join(sidecar_name), b"sidecar").unwrap();
+
+        assert_eq!(
+            resolve_portable_gui_exe_path(cli_only_dir.path(), &standalone_cli),
+            None
+        );
     }
 }

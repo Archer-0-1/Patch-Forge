@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/patchforge-core",
+    "crates/patchforge-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "1.0.4"
+edition = "2021"
+authors = ["PatchForge"]
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

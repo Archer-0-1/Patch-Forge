@@ -28,6 +28,7 @@ interface HeaderBarProps {
   onRefresh: () => void;
   availableUpdateVersion?: string | null;
   onOpenUpdate?: () => void;
+  tokenStorageLabel?: string;
 }
 
 export function HeaderBar({
@@ -44,6 +45,7 @@ export function HeaderBar({
   onRefresh,
   availableUpdateVersion,
   onOpenUpdate,
+  tokenStorageLabel = "DPAPI Encrypted",
 }: HeaderBarProps) {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -156,7 +158,7 @@ export function HeaderBar({
               {accountMenuOpen && (
                 <div className="absolute right-0 mt-1.5 w-52 rounded-xl bg-zinc-900 border border-zinc-700/80 shadow-xl py-1.5 z-40">
                   <div className="px-3 py-1.5 border-b border-zinc-800">
-                    <div className="text-[11px] text-zinc-400">Steam Session (DPAPI Encrypted)</div>
+                    <div className="text-[11px] text-zinc-400">Steam Session ({tokenStorageLabel})</div>
                     <div className="text-xs font-medium text-zinc-100 truncate">{steamAccount}</div>
                   </div>
                   <button

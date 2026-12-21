@@ -4,6 +4,7 @@
   "description": "Default capabilities for PatchForge",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:allow-open"
   ]
 }

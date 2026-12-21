@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub const DEPOT_FILE_FLAG_EXECUTABLE: u32 = 32;
 pub const DEPOT_FILE_FLAG_DIRECTORY: u32 = 64;
 pub const DEPOT_FILE_FLAG_SYMLINK: u32 = 512;
 
@@ -23,10 +24,17 @@ pub struct FileManifestEntry {
     pub total_size: u64,
     pub flags: u32,
     pub sha1: String,
+    #[serde(default)]
+    pub link_target: Option<String>,
     pub chunks: Vec<ChunkEntry>,
 }
 
 impl FileManifestEntry {
+    #[inline]
+    pub fn is_executable(&self) -> bool {
+        (self.flags & DEPOT_FILE_FLAG_EXECUTABLE) != 0
+    }
+
     #[inline]
     pub fn is_directory(&self) -> bool {
         (self.flags & DEPOT_FILE_FLAG_DIRECTORY) != 0

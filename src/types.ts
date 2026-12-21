@@ -80,10 +80,16 @@ export interface AppSettings {
   fast_mode: boolean;
   custom_libraries: string[];
   custom_cache_dir: string | null;
+  cdn_threads?: number | null;
+  io_window_mb?: number | null;
 }
+
+export type InstallKind = "nsis" | "portable" | "appimage" | "linux_portable" | "linux_package";
 
 export interface SystemInfo {
   app_version: string;
+  os?: "windows" | "linux" | "macos" | string;
+  token_storage?: "dpapi" | "secret_service" | "file_0600" | string;
   total_ram_mb: number;
   logical_cpus: number;
   sidecar_found: boolean;
@@ -91,7 +97,7 @@ export interface SystemInfo {
   cache_dir: string;
   cache_free_bytes: number;
   cache_used_bytes: number;
-  install_kind?: "nsis" | "portable";
+  install_kind?: InstallKind;
 }
 
 export interface PatchProgressState {
@@ -128,9 +134,17 @@ export interface UpdateCheckResult {
   releaseUrl: string;
   installerUrl: string | null;
   portableUrl: string | null;
+  linuxAppImageUrl?: string | null;
+  linuxDebUrl?: string | null;
+  linuxRpmUrl?: string | null;
+  linuxPortableUrl?: string | null;
   checksumsUrl: string | null;
   installerSize: number | null;
   portableSize: number | null;
+  linuxAppImageSize?: number | null;
+  linuxDebSize?: number | null;
+  linuxRpmSize?: number | null;
+  linuxPortableSize?: number | null;
   publishedAt: string | null;
   error?: string;
 }

@@ -100,7 +100,7 @@ export function PatchProgressPanel({
         <div className="flex items-center gap-2 text-[11px] text-amber-300/90">
           <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
           <span>
-            Window close and Windows auto-sleep are temporarily locked until patching completes.
+            Window close and system auto-sleep are temporarily locked until patching completes.
           </span>
         </div>
       )}

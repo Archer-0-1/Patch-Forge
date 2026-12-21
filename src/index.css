@@ -2,6 +2,58 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+html,
+body {
+  color-scheme: dark;
+  background-color: #09090b;
+}
+
+/* Ensure native <select> controls never render light GTK3 backgrounds with white text on Linux WebKit2GTK */
+select {
+  color-scheme: dark;
+  -webkit-appearance: none;
+  appearance: none;
+  background-color: #09090b;
+  color: #f4f4f5;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.65rem center;
+  background-size: 12px 12px;
+  padding-right: 2rem;
+}
+
+select option {
+  background-color: #09090b;
+  color: #f4f4f5;
+}
+
+/* Consistent dark range slider across Windows WebView2 and Linux WebKit2GTK */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #27272a;
+  outline: none;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #10b981;
+  border: 2px solid #ecfdf5;
+  cursor: pointer;
+}
+
+input[type="range"]:disabled::-webkit-slider-thumb {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

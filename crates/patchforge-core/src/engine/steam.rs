@@ -35,7 +35,8 @@ pub struct SteamDiscoveryResult {
     pub games: Vec<InstalledGame>,
 }
 
-/// Normalizes a path string for case-insensitive deduplication on Windows.
+/// Normalizes a path string for deduplication across Windows and Unix.
+/// On Unix, preserves `"/"` for the root filesystem so mount lookups never collapse to `""`.
 pub fn normalize_path_key(p: &Path) -> String {
     let raw = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = raw.to_string_lossy().to_string();
@@ -49,21 +50,93 @@ pub fn normalize_path_key(p: &Path) -> String {
     }
     #[cfg(not(windows))]
     {
-        s.trim_end_matches('/').to_string()
+        if s.len() > 1 {
+            let trimmed = s.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            s
+        }
     }
 }
 
-/// Checks whether `steam.exe` (or `steam` on Linux/macOS) is currently running.
+/// Returns true when `target_key` equals `mount_key` or resides inside it on a path boundary
+/// (preventing `/mnt/games2` from matching `/mnt/game` and ensuring Unix `/` matches all paths).
+pub fn path_matches_mount(target_key: &str, mount_key: &str) -> bool {
+    if mount_key.is_empty() {
+        return false;
+    }
+    if target_key == mount_key {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        target_key.len() > mount_key.len()
+            && target_key.starts_with(mount_key)
+            && target_key.as_bytes()[mount_key.len()] == b'\\'
+    }
+    #[cfg(not(windows))]
+    {
+        if mount_key == "/" {
+            return target_key.starts_with('/');
+        }
+        target_key.len() > mount_key.len()
+            && target_key.starts_with(mount_key)
+            && target_key.as_bytes()[mount_key.len()] == b'/'
+    }
+}
+
+/// Checks whether `steam.exe` (Windows) or Steam client (`steam` / `/ubuntu12_32/steam` on Unix)
+/// is currently running, without false-matching `SteamSidecar`.
 pub fn is_steam_running() -> bool {
-    let mut sys = System::new();
+    let mut sys = System::new_with_specifics(
+        RefreshKind::new().with_processes(ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet)),
+    );
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     sys.processes().values().any(|p| {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
-        name == "steam.exe" || name == "steam"
+        #[cfg(windows)]
+        {
+            name == "steam.exe"
+        }
+        #[cfg(not(windows))]
+        {
+            if name == "steam" {
+                return true;
+            }
+            p.exe()
+                .map(|e| {
+                    let s = e.to_string_lossy();
+                    s.ends_with("/ubuntu12_32/steam") || s.ends_with("/ubuntu12_64/steam")
+                })
+                .unwrap_or(false)
+        }
     })
 }
 
-/// Returns names of any running processes whose executable resides inside `install_dir`.
+/// Converts a Wine/Proton argument like `Z:\home\user\game\foo.exe` into `/home/user/game/foo.exe`.
+#[cfg(not(windows))]
+fn normalize_wine_arg_path(arg: &str) -> Option<String> {
+    let trimmed = arg.trim().trim_matches('"');
+    if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].eq_ignore_ascii_case(&b'z')
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/')
+    {
+        let converted = trimmed[2..].replace('\\', "/");
+        Some(converted)
+    } else if trimmed.starts_with('/') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns names of any running processes whose executable, cwd, or Proton/Wine command line
+/// resides inside `install_dir`.
 pub fn find_running_game_processes(install_dir: &Path) -> Vec<String> {
     let install_key = normalize_path_key(install_dir);
     if install_key.is_empty() {
@@ -76,12 +149,36 @@ pub fn find_running_game_processes(install_dir: &Path) -> Vec<String> {
 
     let mut found = HashSet::new();
     for p in sys.processes().values() {
+        let mut matched = false;
         if let Some(exe) = p.exe() {
             let exe_key = normalize_path_key(exe);
-            let sep = if cfg!(windows) { "\\" } else { "/" };
-            if exe_key == install_key || exe_key.starts_with(&format!("{}{}", install_key, sep)) {
-                found.insert(p.name().to_string_lossy().to_string());
+            if path_matches_mount(&exe_key, &install_key) {
+                matched = true;
             }
+        }
+        #[cfg(not(windows))]
+        if !matched {
+            if let Some(cwd) = p.cwd() {
+                let cwd_key = normalize_path_key(cwd);
+                if path_matches_mount(&cwd_key, &install_key) {
+                    matched = true;
+                }
+            }
+            if !matched {
+                for raw_arg in p.cmd() {
+                    let arg = raw_arg.to_string_lossy();
+                    if let Some(candidate) = normalize_wine_arg_path(&arg) {
+                        let cand_key = normalize_path_key(Path::new(&candidate));
+                        if path_matches_mount(&cand_key, &install_key) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            found.insert(p.name().to_string_lossy().to_string());
         }
     }
     let mut list: Vec<String> = found.into_iter().collect();
@@ -106,8 +203,7 @@ pub fn mount_point_key_for_path(path: &Path) -> Option<String> {
 
     for disk in disks.list() {
         let mount_key = normalize_path_key(disk.mount_point());
-        if !mount_key.is_empty() && target_key.starts_with(&mount_key) && mount_key.len() >= best_len
-        {
+        if path_matches_mount(&target_key, &mount_key) && mount_key.len() >= best_len {
             best_len = mount_key.len();
             best_key = Some(mount_key);
         }
@@ -140,8 +236,7 @@ pub fn free_space_for_path(path: &Path) -> u64 {
 
     for disk in disks.list() {
         let mount_key = normalize_path_key(disk.mount_point());
-        if !mount_key.is_empty() && target_key.starts_with(&mount_key) && mount_key.len() >= best_len
-        {
+        if path_matches_mount(&target_key, &mount_key) && mount_key.len() >= best_len {
             best_len = mount_key.len();
             best_free = disk.available_space();
         }
@@ -149,26 +244,69 @@ pub fn free_space_for_path(path: &Path) -> u64 {
     best_free
 }
 
-/// Fails with an actionable message if `appmanifest_<appid>.acf` is marked Read-Only.
+/// Fails with an actionable message if `appmanifest_<appid>.acf` is missing or not writable.
 pub fn check_acf_writable(acf_path: &Path) -> Result<()> {
     if !acf_path.exists() {
         anyhow::bail!(
-            "Steam manifest {:?} was not found. Click Refresh to rescan your Steam libraries.",
+            "Steam manifest {:?} was not found. Refresh to rescan your Steam libraries.",
             acf_path
         );
     }
     let meta = fs::metadata(acf_path)?;
     if meta.permissions().readonly() {
+        #[cfg(windows)]
         anyhow::bail!(
             "Steam manifest {:?} is marked Read-Only. Right-click it -> Properties -> uncheck Read-only so PatchForge can update Steam after patching.",
+            acf_path
+        );
+        #[cfg(not(windows))]
+        anyhow::bail!(
+            "Steam manifest {:?} is read-only. Fix permissions with `chmod u+w {:?}` so PatchForge can update Steam after patching.",
+            acf_path,
+            acf_path
+        );
+    }
+    if let Err(e) = fs::OpenOptions::new().write(true).open(acf_path) {
+        #[cfg(windows)]
+        anyhow::bail!(
+            "Steam manifest {:?} is not writable ({}). Check file permissions or ownership so PatchForge can update Steam after patching.",
+            acf_path,
+            e
+        );
+        #[cfg(not(windows))]
+        anyhow::bail!(
+            "Steam manifest {:?} is not writable ({}). Check file ownership/permissions (e.g. `chmod u+w {:?}`).",
+            acf_path,
+            e,
             acf_path
         );
     }
     Ok(())
 }
 
-/// Locates the root Steam installation directory across registry keys and standard drive paths.
-pub fn find_steam_root() -> Option<PathBuf> {
+/// Locates all discovered Steam root directories (handles native, Debian, Flatpak, and Snap on Linux).
+pub fn find_steam_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_root = |p: PathBuf| {
+        if !p.join("steamapps").exists() {
+            return;
+        }
+        let key = normalize_path_key(&p);
+        if !key.is_empty() && seen.insert(key) {
+            roots.push(p);
+        }
+    };
+
+    if let Some(env_roots) = std::env::var_os("PATCHFORGE_STEAM_ROOT") {
+        for p in std::env::split_paths(&env_roots) {
+            if !p.as_os_str().is_empty() {
+                push_root(p);
+            }
+        }
+    }
+
     #[cfg(windows)]
     {
         use winreg::enums::*;
@@ -177,10 +315,7 @@ pub fn find_steam_root() -> Option<PathBuf> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(key) = hkcu.open_subkey("Software\\Valve\\Steam") {
             if let Ok(path) = key.get_value::<String, _>("SteamPath") {
-                let p = PathBuf::from(path);
-                if p.exists() {
-                    return Some(p);
-                }
+                push_root(PathBuf::from(path));
             }
         }
 
@@ -191,10 +326,7 @@ pub fn find_steam_root() -> Option<PathBuf> {
         ] {
             if let Ok(key) = hklm.open_subkey(subkey) {
                 if let Ok(path) = key.get_value::<String, _>("InstallPath") {
-                    let p = PathBuf::from(path);
-                    if p.exists() {
-                        return Some(p);
-                    }
+                    push_root(PathBuf::from(path));
                 }
             }
         }
@@ -206,10 +338,7 @@ pub fn find_steam_root() -> Option<PathBuf> {
                 r"Program Files\Steam",
                 r"Steam",
             ] {
-                let p = PathBuf::from(format!(r"{}:\{}", dl, suffix));
-                if p.join("steamapps").exists() {
-                    return Some(p);
-                }
+                push_root(PathBuf::from(format!(r"{}:\{}", dl, suffix)));
             }
         }
     }
@@ -217,19 +346,30 @@ pub fn find_steam_root() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         if let Some(home) = dirs::home_dir() {
-            for rel in [".local/share/Steam", ".steam/steam"] {
-                let p = home.join(rel);
-                if p.exists() {
-                    return Some(p);
-                }
+            for rel in [
+                ".local/share/Steam",
+                ".steam/steam",
+                ".steam/root",
+                ".steam/debian-installation",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+                ".var/app/com.valvesoftware.Steam/.steam/steam",
+                "snap/steam/common/.local/share/Steam",
+            ] {
+                push_root(home.join(rel));
             }
         }
     }
-    None
+
+    roots
 }
 
-/// Extracts all Steam library folders from `libraryfolders.vdf`, merging optional custom folders,
-/// and deduplicating cleanly by normalized filesystem path.
+/// Locates the primary root Steam installation directory.
+pub fn find_steam_root() -> Option<PathBuf> {
+    find_steam_roots().into_iter().next()
+}
+
+/// Extracts all Steam library folders from `libraryfolders.vdf` across every discovered Steam root,
+/// merging optional custom folders, and deduplicating cleanly by normalized filesystem path.
 pub fn discover_steam_libraries_with_extra(extra_libs: &[PathBuf]) -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -244,7 +384,7 @@ pub fn discover_steam_libraries_with_extra(extra_libs: &[PathBuf]) -> Vec<PathBu
         }
     };
 
-    if let Some(root) = find_steam_root() {
+    for root in find_steam_roots() {
         let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
         push_lib(root);
 
@@ -473,14 +613,24 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
     })
 }
 
+/// Loads a single `InstalledGame` directly from an explicit `appmanifest_<appid>.acf` file path.
+pub fn load_game_from_acf_path(acf_path: &Path) -> Result<InstalledGame> {
+    if !acf_path.is_file() {
+        anyhow::bail!("ACF manifest not found: {:?}", acf_path);
+    }
+    let steamapps_dir = acf_path
+        .parent()
+        .context("ACF manifest has no parent directory")?;
+    let library_path = steamapps_dir
+        .parent()
+        .unwrap_or(steamapps_dir);
+    parse_appmanifest(acf_path, library_path)
+}
+
 /// Persistent index of install directories that currently hold `.patchforge.wal` files,
 /// enabling instant detection for any game even on huge file trees.
 fn active_wals_index_path() -> Option<PathBuf> {
-    Some(
-        dirs::data_local_dir()?
-            .join("PatchForge")
-            .join("active_wals.json"),
-    )
+    Some(crate::config::app_data_dir().join("active_wals.json"))
 }
 
 fn load_active_wal_dirs() -> HashSet<String> {
@@ -880,7 +1030,7 @@ mod tests {
         fs::set_permissions(&acf, perms).unwrap();
 
         let err = check_acf_writable(&acf).unwrap_err().to_string();
-        assert!(err.contains("Read-Only"));
+        assert!(err.to_ascii_lowercase().contains("read-only"));
 
         let mut reset = fs::metadata(&acf).unwrap().permissions();
         reset.set_readonly(false);

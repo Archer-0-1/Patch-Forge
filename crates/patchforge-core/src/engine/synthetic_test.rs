@@ -63,6 +63,7 @@ pub fn run_synthetic_crash_benchmark(size_mb: usize) -> Result<SyntheticTestResu
         total_size: (num_chunks * chunk_size) as u64,
         flags: 0,
         sha1: String::new(),
+        link_target: None,
         chunks: old_manifest_chunks,
     };
 
@@ -113,6 +114,7 @@ pub fn run_synthetic_crash_benchmark(size_mb: usize) -> Result<SyntheticTestResu
         total_size: offset,
         flags: 0,
         sha1: String::new(),
+        link_target: None,
         chunks: new_manifest_chunks,
     };
 

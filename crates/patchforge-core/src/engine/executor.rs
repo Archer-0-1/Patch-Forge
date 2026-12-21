@@ -628,6 +628,7 @@ mod tests {
             total_size: 131072,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![make_chunk(&chunk_a, 0), make_chunk(&chunk_b, 65536)],
         };
         let new_m = FileManifestEntry {
@@ -635,6 +636,7 @@ mod tests {
             total_size: 131072,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![make_chunk(&chunk_b, 0), make_chunk(&chunk_a, 65536)],
         };
 
@@ -677,6 +679,7 @@ mod tests {
             total_size: 98304,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![make_chunk(&c0, 0), make_chunk(&c1, 32768), make_chunk(&c2, 65536)],
         };
         let c_new: Vec<u8> = vec![0x44; 32768];
@@ -685,6 +688,7 @@ mod tests {
             total_size: 131072,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![
                 make_chunk(&c_new, 0),
                 make_chunk(&c0, 32768),
@@ -737,6 +741,7 @@ mod tests {
             total_size: raw.len() as u64,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: old_chunks.clone(),
         };
 
@@ -756,6 +761,7 @@ mod tests {
             total_size: (num_chunks * chunk_sz) as u64,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: new_chunks,
         };
 
@@ -781,10 +787,30 @@ mod tests {
         assert_eq!(bad.len(), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn vdf_library_dedup_key_normalizes_case_and_slashes() {
         let a = crate::engine::steam::normalize_path_key(Path::new(r"D:\SteamLibrary/"));
         let b = crate::engine::steam::normalize_path_key(Path::new(r"d:/steamlibrary"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn unix_root_and_mount_prefix_boundaries_match_accurately() {
+        use crate::engine::steam::path_matches_mount;
+        #[cfg(not(windows))]
+        {
+            assert_eq!(crate::engine::steam::normalize_path_key(Path::new("/")), "/");
+            assert!(path_matches_mount("/home/user/.local/share/Steam", "/"));
+            assert!(path_matches_mount("/mnt/game/ark", "/mnt/game"));
+            assert!(!path_matches_mount("/mnt/games2/ark", "/mnt/game"));
+            assert!(path_matches_mount("/mnt/game", "/mnt/game"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(path_matches_mount(r"c:\games\ark", "c:"));
+            assert!(path_matches_mount(r"d:\steam\common", r"d:\steam"));
+            assert!(!path_matches_mount(r"d:\steam2\common", r"d:\steam"));
+        }
     }
 }

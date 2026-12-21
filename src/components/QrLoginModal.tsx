@@ -6,10 +6,17 @@ interface QrLoginModalProps {
   open: boolean;
   qrUrl: string | null;
   loginStatus: string | null;
+  tokenStorageHint?: string;
   onCancel: () => void;
 }
 
-export function QrLoginModal({ open, qrUrl, loginStatus, onCancel }: QrLoginModalProps) {
+export function QrLoginModal({
+  open,
+  qrUrl,
+  loginStatus,
+  tokenStorageHint = "Windows DPAPI",
+  onCancel,
+}: QrLoginModalProps) {
   if (!open) return null;
 
   return (
@@ -63,7 +70,7 @@ export function QrLoginModal({ open, qrUrl, loginStatus, onCancel }: QrLoginModa
           <div className="flex items-center gap-2 text-[11px] text-zinc-400">
             <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>
-              Your Steam refresh token is encrypted locally with Windows DPAPI for your user account.
+              Your Steam refresh token is stored locally using {tokenStorageHint} for your user account.
             </span>
           </div>
         </div>

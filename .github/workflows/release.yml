@@ -20,7 +20,36 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  meta:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve release tag
+        id: resolve
+        run: |
+          tag="${{ github.ref_name }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            manual="$(echo "${{ inputs.tag }}" | xargs)"
+            if [ -n "$manual" ]; then
+              tag="$manual"
+            else
+              ver="$(node -p "require('./package.json').version")"
+              tag="v${ver}"
+            fi
+          fi
+          case "$tag" in
+            v*) ;;
+            *) tag="v${tag}" ;;
+          esac
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag}"
+
+  build-windows:
+    needs: meta
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -42,86 +71,192 @@ jobs:
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
 
-      - name: Resolve release tag
-        id: meta
+      - name: Publish self-contained SteamSidecar (win-x64)
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $manual = "${{ inputs.tag }}".Trim()
-            if ($manual) {
-              $tag = $manual
-            } else {
-              $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-              $tag = "v$($pkg.version)"
-            }
-          }
-          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Release tag: $tag"
-
-      - name: Publish self-contained SteamSidecar
-        shell: pwsh
-        run: |
-          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r win-x64 -o steam-sidecar/publish-out
+          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r win-x64 -o steam-sidecar/publish-out-win
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
-          Copy-Item steam-sidecar/publish-out/SteamSidecar.exe src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe -Force
+          Copy-Item steam-sidecar/publish-out-win/SteamSidecar.exe src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe -Force
 
-      - name: Run Rust test suite
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build headless patchforge-cli.exe & stage externalBin
+        shell: pwsh
+        run: |
+          cargo build --release -p patchforge-cli
+          Copy-Item target/release/patchforge-cli.exe src-tauri/binaries/patchforge-cli-x86_64-pc-windows-msvc.exe -Force
 
-      - name: Install frontend dependencies & build Tauri bundle
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Install frontend dependencies & build Tauri NSIS bundle
         run: |
           npm ci
-          npm run tauri build
+          npx tauri build --bundles nsis
 
-      - name: Package release artifacts & checksums
+      - name: Package Windows artifacts
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $outDir = "release-artifacts"
+          $tag = "${{ needs.meta.outputs.tag }}"
+          $outDir = "release-artifacts-windows"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          $nsis = Get-ChildItem "target/release/bundle/nsis/*.exe" | Select-Object -First 1
           if (-not $nsis) { throw "NSIS installer not found" }
           Copy-Item $nsis.FullName (Join-Path $outDir $nsis.Name) -Force
 
-          $portableStage = Join-Path $env:RUNNER_TEMP "patchforge-portable"
+          $portableStage = Join-Path $env:RUNNER_TEMP "patchforge-portable-win"
           Remove-Item $portableStage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
-          Copy-Item "src-tauri/target/release/patchforge.exe" (Join-Path $portableStage "PatchForge.exe") -Force
+          Copy-Item "target/release/patchforge.exe" (Join-Path $portableStage "PatchForge.exe") -Force
+          Copy-Item "target/release/patchforge-cli.exe" (Join-Path $portableStage "patchforge-cli.exe") -Force
           Copy-Item "src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe" (Join-Path $portableStage "SteamSidecar.exe") -Force
           Copy-Item "LICENSE" (Join-Path $portableStage "LICENSE") -Force
           Copy-Item "README.md" (Join-Path $portableStage "README.md") -Force
+          Compress-Archive -Path "$portableStage/*" -DestinationPath (Join-Path $outDir "PatchForge-$tag-windows-x64-portable.zip") -Force
 
-          $zipPath = Join-Path $outDir "PatchForge-$tag-windows-x64-portable.zip"
-          Compress-Archive -Path "$portableStage/*" -DestinationPath $zipPath -Force
+          $cliStage = Join-Path $env:RUNNER_TEMP "patchforge-cli-win"
+          Remove-Item $cliStage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+          Copy-Item "target/release/patchforge-cli.exe" (Join-Path $cliStage "patchforge-cli.exe") -Force
+          Copy-Item "src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe" (Join-Path $cliStage "SteamSidecar.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $cliStage "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $cliStage "README.md") -Force
+          Compress-Archive -Path "$cliStage/*" -DestinationPath (Join-Path $outDir "PatchForge-CLI-$tag-windows-x64.zip") -Force
 
-          $checksumLines = Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          }
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path $outDir) "SHA256SUMS.txt"), $checksumLines, $utf8NoBom)
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts-windows/*
+
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Publish self-contained SteamSidecar (linux-x64)
+        run: |
+          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r linux-x64 -o steam-sidecar/publish-out-linux
+          mkdir -p src-tauri/binaries
+          cp -f steam-sidecar/publish-out-linux/SteamSidecar src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu
+          chmod +x src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu
+
+      - name: Build headless patchforge-cli, stage externalBin & verify zero GUI linkage
+        run: |
+          cargo build --release -p patchforge-cli
+          ! ldd target/release/patchforge-cli | grep -Eqi 'libgtk|libwebkit|libX11|libwayland'
+          cp -f target/release/patchforge-cli src-tauri/binaries/patchforge-cli-x86_64-unknown-linux-gnu
+          chmod +x src-tauri/binaries/patchforge-cli-x86_64-unknown-linux-gnu
+
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Install frontend dependencies & build Tauri Linux bundles
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npm ci
+          npx tauri build --bundles deb,rpm,appimage
+
+      - name: Package Linux artifacts
+        run: |
+          tag="${{ needs.meta.outputs.tag }}"
+          outDir="release-artifacts-linux"
+          mkdir -p "$outDir"
+
+          cp -f target/release/bundle/appimage/*.AppImage "$outDir/"
+          cp -f target/release/bundle/deb/*.deb "$outDir/"
+          cp -f target/release/bundle/rpm/*.rpm "$outDir/"
+
+          portableStage="$RUNNER_TEMP/patchforge-portable-linux"
+          rm -rf "$portableStage"
+          mkdir -p "$portableStage"
+          cp -f target/release/patchforge "$portableStage/patchforge"
+          cp -f target/release/patchforge-cli "$portableStage/patchforge-cli"
+          cp -f src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu "$portableStage/SteamSidecar"
+          cp -f LICENSE README.md "$portableStage/"
+          chmod 0755 "$portableStage/patchforge" "$portableStage/patchforge-cli" "$portableStage/SteamSidecar"
+          tar -czf "$outDir/PatchForge-${tag}-linux-x64-portable.tar.gz" -C "$portableStage" .
+
+          cliStage="$RUNNER_TEMP/patchforge-cli-linux"
+          rm -rf "$cliStage"
+          mkdir -p "$cliStage"
+          cp -f target/release/patchforge-cli "$cliStage/patchforge-cli"
+          cp -f src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu "$cliStage/SteamSidecar"
+          cp -f LICENSE README.md "$cliStage/"
+          chmod 0755 "$cliStage/patchforge-cli" "$cliStage/SteamSidecar"
+          tar -czf "$outDir/PatchForge-CLI-${tag}-linux-x64.tar.gz" -C "$cliStage" .
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release-artifacts-linux/*
+
+  publish-release:
+    needs: [meta, build-windows, build-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          ls -la
+          sha256sum * | sort -k2 > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $files = Get-ChildItem "release-artifacts/*" | ForEach-Object { $_.FullName }
-
-          gh release view $tag 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @files --clobber
-          } else {
-            $flags = @("--title", "PatchForge for Steam $tag", "--generate-notes")
-            if ("${{ inputs.prerelease }}" -eq "true") {
-              $flags += "--prerelease"
-            }
-            gh release create $tag @files @flags
-          }
+          tag="${{ needs.meta.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-artifacts/* --clobber
+          else
+            flags=(--title "PatchForge for Steam ${tag}" --generate-notes)
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$tag" release-artifacts/* "${flags[@]}"
+          fi

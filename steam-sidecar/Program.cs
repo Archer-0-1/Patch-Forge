@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,13 +14,179 @@ static void Emit(string type, object payload)
     Console.Out.Flush();
 }
 
+static string AppDataDir()
+{
+    var customDir = Environment.GetEnvironmentVariable("PATCHFORGE_DATA_DIR");
+    var dir = !string.IsNullOrWhiteSpace(customDir)
+        ? customDir.Trim()
+        : Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PatchForge");
+    Directory.CreateDirectory(dir);
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+    {
+        try
+        {
+            File.SetUnixFileMode(dir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        catch { }
+    }
+    return dir;
+}
+
+static string TokenStoragePreference()
+{
+    return (Environment.GetEnvironmentVariable("PATCHFORGE_TOKEN_STORAGE") ?? "auto")
+        .Trim()
+        .ToLowerInvariant();
+}
+
 static string TokenFilePath()
 {
-    var dir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "PatchForge");
-    Directory.CreateDirectory(dir);
-    return Path.Combine(dir, "session.json");
+    return Path.Combine(AppDataDir(), "session.json");
+}
+
+static bool IsSecretServiceAvailable()
+{
+    if (!OperatingSystem.IsLinux())
+        return false;
+
+    var dbus = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+    if (string.IsNullOrWhiteSpace(dbus))
+        return false;
+
+    try
+    {
+        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var part in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (File.Exists(Path.Combine(part, "secret-tool")))
+                return true;
+        }
+    }
+    catch { }
+    return false;
+}
+
+static bool TryStoreInSecretService(string accountName, string refreshToken)
+{
+    if (!IsSecretServiceAvailable())
+        return false;
+    try
+    {
+        var psi = new ProcessStartInfo("secret-tool")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("store");
+        psi.ArgumentList.Add("--label=PatchForge Steam Session");
+        psi.ArgumentList.Add("service");
+        psi.ArgumentList.Add("patchforge");
+        psi.ArgumentList.Add("account");
+        psi.ArgumentList.Add(accountName);
+
+        using var proc = Process.Start(psi);
+        if (proc == null) return false;
+        proc.StandardInput.Write(refreshToken);
+        proc.StandardInput.Close();
+        proc.WaitForExit(5000);
+        return proc.ExitCode == 0;
+    }
+    catch
+    {
+        return false;
+    }
+}
+
+static string? TryLookupInSecretService(string accountName)
+{
+    if (!IsSecretServiceAvailable())
+        return null;
+    try
+    {
+        var psi = new ProcessStartInfo("secret-tool")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("lookup");
+        psi.ArgumentList.Add("service");
+        psi.ArgumentList.Add("patchforge");
+        psi.ArgumentList.Add("account");
+        psi.ArgumentList.Add(accountName);
+
+        using var proc = Process.Start(psi);
+        if (proc == null) return null;
+        string stdout = proc.StandardOutput.ReadToEnd();
+        proc.WaitForExit(5000);
+        if (proc.ExitCode == 0)
+        {
+            var trimmed = stdout.Trim();
+            return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        }
+    }
+    catch { }
+    return null;
+}
+
+static void TryClearSecretService(string accountName)
+{
+    if (!IsSecretServiceAvailable())
+        return;
+    try
+    {
+        var psi = new ProcessStartInfo("secret-tool")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("clear");
+        psi.ArgumentList.Add("service");
+        psi.ArgumentList.Add("patchforge");
+        psi.ArgumentList.Add("account");
+        psi.ArgumentList.Add(accountName);
+
+        using var proc = Process.Start(psi);
+        proc?.WaitForExit(5000);
+    }
+    catch { }
+}
+
+static async Task WritePrivateTextFileAsync(string path, string content)
+{
+    var tmp = path + ".tmp";
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+    {
+        var opts = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+        };
+        await using (var fs = new FileStream(tmp, opts))
+        await using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+        {
+            await writer.WriteAsync(content);
+        }
+        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch { }
+    }
+    else
+    {
+        await File.WriteAllTextAsync(tmp, content, new UTF8Encoding(false));
+        File.Move(tmp, path, overwrite: true);
+    }
 }
 
 static string ProtectToken(string plaintext)
@@ -36,6 +203,13 @@ static string ProtectToken(string plaintext)
 
 static string UnprotectToken(SessionTokenFile session)
 {
+    if (string.Equals(session.Storage, "secret_service", StringComparison.OrdinalIgnoreCase))
+    {
+        var fromKeyring = TryLookupInSecretService(session.AccountName);
+        if (!string.IsNullOrEmpty(fromKeyring))
+            return fromKeyring;
+        throw new InvalidOperationException("Could not read Steam token from Linux Secret Service keyring. Sign in again.");
+    }
     if (!string.IsNullOrEmpty(session.ProtectedRefreshToken))
     {
         byte[] blob = Convert.FromBase64String(session.ProtectedRefreshToken);
@@ -54,15 +228,47 @@ static string UnprotectToken(SessionTokenFile session)
 
 static async Task SaveSessionAsync(string accountName, string refreshToken)
 {
-    var session = new SessionTokenFile(
-        AccountName: accountName,
-        ProtectedRefreshToken: ProtectToken(refreshToken),
-        RefreshToken: null);
+    SessionTokenFile session;
+    var pref = TokenStoragePreference();
+    if (OperatingSystem.IsWindows())
+    {
+        session = new SessionTokenFile(
+            AccountName: accountName,
+            ProtectedRefreshToken: ProtectToken(refreshToken),
+            RefreshToken: null,
+            Storage: "dpapi");
+    }
+    else if (pref == "file" || pref == "file_0600")
+    {
+        session = new SessionTokenFile(
+            AccountName: accountName,
+            ProtectedRefreshToken: ProtectToken(refreshToken),
+            RefreshToken: null,
+            Storage: "file_0600");
+    }
+    else if (TryStoreInSecretService(accountName, refreshToken))
+    {
+        session = new SessionTokenFile(
+            AccountName: accountName,
+            ProtectedRefreshToken: null,
+            RefreshToken: null,
+            Storage: "secret_service");
+    }
+    else if (pref == "secret_service")
+    {
+        throw new InvalidOperationException("PATCHFORGE_TOKEN_STORAGE=secret_service was requested, but Linux Secret Service (DBUS + secret-tool) is unavailable.");
+    }
+    else
+    {
+        session = new SessionTokenFile(
+            AccountName: accountName,
+            ProtectedRefreshToken: ProtectToken(refreshToken),
+            RefreshToken: null,
+            Storage: "file_0600");
+    }
+
     var json = JsonSerializer.Serialize(session, new JsonSerializerOptions { WriteIndented = true });
-    var path = TokenFilePath();
-    var tmp = path + ".tmp";
-    await File.WriteAllTextAsync(tmp, json);
-    File.Move(tmp, path, overwrite: true);
+    await WritePrivateTextFileAsync(TokenFilePath(), json);
 }
 
 static async Task<(SteamClient Client, CallbackManager Manager, SteamUser User, SteamApps Apps, SteamContent Content, Task PumpTask, CancellationTokenSource Cts)> ConnectAsync()
@@ -166,7 +372,7 @@ static bool VerifyChunkSha1(ReadOnlySpan<byte> data, string expectedHex)
 
 if (args.Length == 0)
 {
-    Emit("error", "Usage: SteamSidecar <login-qr|fetch-plan|download-chunks> ...");
+    Emit("error", "Usage: SteamSidecar <login-qr|login-credentials|logout|fetch-plan|download-chunks> ...");
     return 1;
 }
 
@@ -174,6 +380,92 @@ var cmd = args[0];
 
 try
 {
+    if (cmd == "logout")
+    {
+        var tokenPath = TokenFilePath();
+        if (File.Exists(tokenPath))
+        {
+            try
+            {
+                var session = JsonSerializer.Deserialize<SessionTokenFile>(await File.ReadAllTextAsync(tokenPath));
+                if (session != null && OperatingSystem.IsLinux())
+                {
+                    TryClearSecretService(session.AccountName);
+                }
+            }
+            catch { }
+            try { File.Delete(tokenPath); } catch { }
+        }
+        Emit("logout_success", new { ok = true });
+        return 0;
+    }
+
+    if (cmd == "login-credentials")
+    {
+        var credLine = await Console.In.ReadLineAsync();
+        if (string.IsNullOrWhiteSpace(credLine))
+        {
+            Emit("error", "Missing credentials JSON on stdin.");
+            return 1;
+        }
+        var creds = JsonSerializer.Deserialize<CredentialsInput>(credLine, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new Exception("Invalid credentials payload.");
+        if (string.IsNullOrWhiteSpace(creds.Username) || string.IsNullOrEmpty(creds.Password))
+        {
+            Emit("error", "Username and password cannot be empty.");
+            return 1;
+        }
+
+        Emit("login_status", "Connecting to Steam network...");
+        var (steamClient, manager, steamUser, _, _, pumpTask, cts) = await ConnectAsync();
+        try
+        {
+            var loggedOnTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.Subscribe<SteamUser.LoggedOnCallback>(cb => loggedOnTcs.TrySetResult(cb));
+            manager.Subscribe<SteamClient.DisconnectedCallback>(_ =>
+                loggedOnTcs.TrySetException(new Exception("Disconnected from Steam CM during logon.")));
+
+            var authSession = await steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(
+                new AuthSessionDetails
+                {
+                    Username = creds.Username.Trim(),
+                    Password = creds.Password,
+                    DeviceFriendlyName = "PatchForge CLI",
+                    IsPersistentSession = true,
+                    Authenticator = new StdioAuthenticator(),
+                });
+
+            Emit("login_status", "Waiting for Steam authentication / Steam Guard...");
+            var pollResult = await authSession.PollingWaitForResultAsync();
+            Emit("login_status", $"Approved! Signing in as {pollResult.AccountName}...");
+
+            steamUser.LogOn(new SteamUser.LogOnDetails
+            {
+                Username = pollResult.AccountName,
+                AccessToken = pollResult.RefreshToken,
+                ShouldRememberPassword = true,
+            });
+
+            var logon = await loggedOnTcs.Task.WaitAsync(TimeSpan.FromSeconds(25));
+            if (logon.Result != EResult.OK)
+            {
+                Emit("error", $"Steam logon failed: {logon.Result}");
+                return 1;
+            }
+
+            await SaveSessionAsync(pollResult.AccountName, pollResult.RefreshToken);
+            Emit("login_status", "Session saved locally.");
+            Emit("login_success", new { accountName = pollResult.AccountName });
+        }
+        finally
+        {
+            cts.Cancel();
+            steamClient.Disconnect();
+            await pumpTask;
+        }
+        return 0;
+    }
+
     if (cmd == "login-qr")
     {
         Emit("login_status", "Connecting to Steam network...");
@@ -553,6 +845,7 @@ static object MapManifest(uint depotId, string manifestId, DepotManifest m)
             total_size = f.TotalSize,
             flags = (uint)f.Flags,
             sha1 = Convert.ToHexString(f.FileHash).ToLowerInvariant(),
+            link_target = string.IsNullOrEmpty(f.LinkTarget) ? null : f.LinkTarget,
             chunks = f.Chunks.Select(c => new
             {
                 sha1 = Convert.ToHexString(c.ChunkID!).ToLowerInvariant(),
@@ -564,7 +857,60 @@ static object MapManifest(uint depotId, string manifestId, DepotManifest m)
     };
 }
 
-record SessionTokenFile(string AccountName, string? ProtectedRefreshToken, string? RefreshToken);
+record SessionTokenFile(string AccountName, string? ProtectedRefreshToken, string? RefreshToken, string? Storage = null);
+record CredentialsInput(string Username, string Password);
+
+sealed class StdioAuthenticator : IAuthenticator
+{
+    private static async Task<string> ReadCodeAsync()
+    {
+        var line = await Console.In.ReadLineAsync();
+        if (string.IsNullOrWhiteSpace(line))
+            throw new OperationCanceledException("Steam Guard code input closed.");
+        using var doc = JsonDocument.Parse(line);
+        if (doc.RootElement.TryGetProperty("code", out var codeEl))
+        {
+            return (codeEl.GetString() ?? string.Empty).Trim();
+        }
+        return string.Empty;
+    }
+
+    public Task<string> GetDeviceCodeAsync(bool previousCodeWasIncorrect)
+    {
+        var line = JsonSerializer.Serialize(new
+        {
+            type = "auth_code_required",
+            payload = new { kind = "device", previousIncorrect = previousCodeWasIncorrect },
+        });
+        Console.WriteLine(line);
+        Console.Out.Flush();
+        return ReadCodeAsync();
+    }
+
+    public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
+    {
+        var line = JsonSerializer.Serialize(new
+        {
+            type = "auth_code_required",
+            payload = new { kind = "email", email, previousIncorrect = previousCodeWasIncorrect },
+        });
+        Console.WriteLine(line);
+        Console.Out.Flush();
+        return ReadCodeAsync();
+    }
+
+    public Task<bool> AcceptDeviceConfirmationAsync()
+    {
+        var line = JsonSerializer.Serialize(new
+        {
+            type = "login_status",
+            payload = "Approve sign-in in your Steam Mobile app...",
+        });
+        Console.WriteLine(line);
+        Console.Out.Flush();
+        return Task.FromResult(true);
+    }
+}
 
 static class WinDpapi
 {

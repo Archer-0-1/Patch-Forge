@@ -9,7 +9,7 @@ on:
       - main
 
 jobs:
-  verify:
+  verify-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -31,20 +31,100 @@ jobs:
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
 
-      - name: Publish self-contained SteamSidecar
+      - name: Publish self-contained SteamSidecar (win-x64)
         shell: pwsh
         run: |
-          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r win-x64 -o steam-sidecar/publish-out
+          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r win-x64 -o steam-sidecar/publish-out-win
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
-          Copy-Item steam-sidecar/publish-out/SteamSidecar.exe src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe -Force
+          Copy-Item steam-sidecar/publish-out-win/SteamSidecar.exe src-tauri/binaries/SteamSidecar-x86_64-pc-windows-msvc.exe -Force
 
-      - name: Run Rust test suite
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build headless patchforge-cli & stage externalBin
+        shell: pwsh
+        run: |
+          cargo build --release -p patchforge-cli
+          Copy-Item target/release/patchforge-cli.exe src-tauri/binaries/patchforge-cli-x86_64-pc-windows-msvc.exe -Force
+
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          .\target\release\patchforge-cli.exe --help | Out-Null
+          .\target\release\patchforge-cli.exe status --json | ConvertFrom-Json | Out-Null
+          .\target\release\patchforge-cli.exe self-test --size-mb 16 --json | ConvertFrom-Json | Out-Null
 
       - name: Install frontend dependencies & build
         run: |
           npm ci
           npm run build
+
+  verify-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Publish self-contained SteamSidecar (linux-x64)
+        run: |
+          dotnet publish steam-sidecar/SteamSidecar.csproj -c Release -r linux-x64 -o steam-sidecar/publish-out-linux
+          mkdir -p src-tauri/binaries
+          cp -f steam-sidecar/publish-out-linux/SteamSidecar src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu
+          chmod +x src-tauri/binaries/SteamSidecar-x86_64-unknown-linux-gnu
+
+      - name: Build headless patchforge-cli, stage externalBin & verify zero GUI linkage
+        run: |
+          cargo build --release -p patchforge-cli
+          ldd target/release/patchforge-cli
+          ! ldd target/release/patchforge-cli | grep -Eqi 'libgtk|libwebkit|libX11|libwayland'
+          cp -f target/release/patchforge-cli src-tauri/binaries/patchforge-cli-x86_64-unknown-linux-gnu
+          chmod +x src-tauri/binaries/patchforge-cli-x86_64-unknown-linux-gnu
+
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Smoke test CLI on Linux
+        run: |
+          ./target/release/patchforge-cli --help >/dev/null
+          ./target/release/patchforge-cli status --json >/dev/null
+          ./target/release/patchforge-cli self-test --size-mb 16 --json >/dev/null
+
+      - name: Check Tauri desktop crate & build frontend
+        run: |
+          npm ci
+          npm run build
+          cargo check -p patchforge

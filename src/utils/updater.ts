@@ -87,11 +87,27 @@ export async function checkForAppUpdate(currentVersion: string): Promise<UpdateC
     const portableAsset = assets.find((a) =>
       (a.name ?? "").toLowerCase().endsWith("-windows-x64-portable.zip")
     );
+    const linuxAppImageAsset = assets.find((a) =>
+      (a.name ?? "").toLowerCase().endsWith(".appimage")
+    );
+    const linuxDebAsset = assets.find((a) =>
+      (a.name ?? "").toLowerCase().endsWith(".deb")
+    );
+    const linuxRpmAsset = assets.find((a) =>
+      (a.name ?? "").toLowerCase().endsWith(".rpm")
+    );
+    const linuxPortableAsset = assets.find((a) =>
+      (a.name ?? "").toLowerCase().endsWith("-linux-x64-portable.tar.gz")
+    );
     const checksumsAsset = assets.find(
       (a) => (a.name ?? "").toLowerCase() === "sha256sums.txt"
     );
     const installerUrl = safeGitHubUrl(setupAsset?.browser_download_url);
     const portableUrl = safeGitHubUrl(portableAsset?.browser_download_url);
+    const linuxAppImageUrl = safeGitHubUrl(linuxAppImageAsset?.browser_download_url);
+    const linuxDebUrl = safeGitHubUrl(linuxDebAsset?.browser_download_url);
+    const linuxRpmUrl = safeGitHubUrl(linuxRpmAsset?.browser_download_url);
+    const linuxPortableUrl = safeGitHubUrl(linuxPortableAsset?.browser_download_url);
     const checksumsUrl = safeGitHubUrl(checksumsAsset?.browser_download_url);
 
     const available = compareSemver(latestVersion, currentVersion) > 0;
@@ -103,9 +119,19 @@ export async function checkForAppUpdate(currentVersion: string): Promise<UpdateC
       releaseUrl,
       installerUrl,
       portableUrl,
+      linuxAppImageUrl,
+      linuxDebUrl,
+      linuxRpmUrl,
+      linuxPortableUrl,
       checksumsUrl,
       installerSize: typeof setupAsset?.size === "number" ? setupAsset.size : null,
       portableSize: typeof portableAsset?.size === "number" ? portableAsset.size : null,
+      linuxAppImageSize:
+        typeof linuxAppImageAsset?.size === "number" ? linuxAppImageAsset.size : null,
+      linuxDebSize: typeof linuxDebAsset?.size === "number" ? linuxDebAsset.size : null,
+      linuxRpmSize: typeof linuxRpmAsset?.size === "number" ? linuxRpmAsset.size : null,
+      linuxPortableSize:
+        typeof linuxPortableAsset?.size === "number" ? linuxPortableAsset.size : null,
       publishedAt: data.published_at ?? null,
     };
   } catch (err) {

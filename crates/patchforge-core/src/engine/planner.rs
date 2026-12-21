@@ -385,6 +385,7 @@ mod tests {
             total_size: 0,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![],
         };
         let plan_zero = build_file_plan(None, &new_zero, 1024 * 1024, 32);
@@ -396,6 +397,7 @@ mod tests {
             total_size: 2000,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![chunk("aaaa", 0, 1000), chunk("bbbb", 1000, 1000)],
         };
         let new_f = FileManifestEntry {
@@ -403,6 +405,7 @@ mod tests {
             total_size: 2000,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![chunk("bbbb", 0, 1000), chunk("aaaa", 1000, 1000)],
         };
         let plan = build_file_plan(Some(&old_f), &new_f, 4096, 16);
@@ -418,6 +421,7 @@ mod tests {
             total_size: 3000,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![
                 chunk("aaa", 0, 1000),
                 chunk("bbb", 1000, 1000),
@@ -429,6 +433,7 @@ mod tests {
             total_size: 3000,
             flags: 0,
             sha1: String::new(),
+            link_target: None,
             chunks: vec![
                 chunk("bbb", 0, 1000),
                 chunk("ccc", 1000, 1000),

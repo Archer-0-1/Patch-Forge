@@ -9,11 +9,12 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes } from "../utils/format";
-import type { UpdateCheckResult, UpdateProgressState } from "../types";
+import type { InstallKind, UpdateCheckResult, UpdateProgressState } from "../types";
 
 interface UpdateActionsProps {
   updateInfo: UpdateCheckResult;
-  installKind: "nsis" | "portable";
+  installKind: InstallKind;
+  os?: string;
   patching: boolean;
   updating: boolean;
   progress: UpdateProgressState | null;
@@ -26,6 +27,7 @@ interface UpdateActionsProps {
 export function UpdateActions({
   updateInfo,
   installKind,
+  os = "windows",
   patching,
   updating,
   progress,
@@ -34,22 +36,62 @@ export function UpdateActions({
   onCancelUpdate,
   onOpenUrl,
 }: UpdateActionsProps) {
-  const autoAssetUrl =
-    installKind === "portable" ? updateInfo.portableUrl : updateInfo.installerUrl;
-  const autoAssetSize =
-    installKind === "portable" ? updateInfo.portableSize : updateInfo.installerSize;
-  const canAutoUpdate = Boolean(autoAssetUrl && updateInfo.checksumsUrl) && !patching && !updating;
-  const canCancel = updating && (progress?.phase === "checking" || progress?.phase === "downloading" || !progress);
+  const isLinux = os === "linux" || installKind.startsWith("linux") || installKind === "appimage";
+
+  let autoAssetUrl: string | null = null;
+  let autoAssetSize: number | null = null;
+  let manualLabel = "Download setup.exe";
+  let manualUrl = updateInfo.installerUrl ?? updateInfo.releaseUrl;
+  let manualSize = updateInfo.installerSize;
+
+  if (installKind === "portable") {
+    autoAssetUrl = updateInfo.portableUrl;
+    autoAssetSize = updateInfo.portableSize;
+  } else if (installKind === "appimage") {
+    autoAssetUrl = updateInfo.linuxAppImageUrl ?? null;
+    autoAssetSize = updateInfo.linuxAppImageSize ?? null;
+    manualLabel = "Download .AppImage";
+    manualUrl = updateInfo.linuxAppImageUrl ?? updateInfo.releaseUrl;
+    manualSize = updateInfo.linuxAppImageSize ?? null;
+  } else if (installKind === "linux_portable") {
+    autoAssetUrl = updateInfo.linuxPortableUrl ?? null;
+    autoAssetSize = updateInfo.linuxPortableSize ?? null;
+    manualLabel = "Download .tar.gz";
+    manualUrl = updateInfo.linuxPortableUrl ?? updateInfo.releaseUrl;
+    manualSize = updateInfo.linuxPortableSize ?? null;
+  } else if (installKind === "linux_package") {
+    autoAssetUrl = null;
+    autoAssetSize = null;
+    manualLabel = "Download .deb";
+    manualUrl = updateInfo.linuxDebUrl ?? updateInfo.releaseUrl;
+    manualSize = updateInfo.linuxDebSize ?? null;
+  } else {
+    autoAssetUrl = updateInfo.installerUrl;
+    autoAssetSize = updateInfo.installerSize;
+  }
+
+  const canAutoUpdate =
+    installKind !== "linux_package" &&
+    Boolean(autoAssetUrl && updateInfo.checksumsUrl) &&
+    !patching &&
+    !updating;
+  const canCancel =
+    updating &&
+    (progress?.phase === "checking" || progress?.phase === "downloading" || !progress);
   const pct = progress?.percent != null ? Math.round(progress.percent) : null;
 
   const autoTitle = patching
     ? "Finish the active game patch before updating PatchForge"
+    : installKind === "linux_package"
+    ? "System package installs (.deb / .rpm) are updated via your package manager or GitHub Releases"
     : !updateInfo.checksumsUrl
-    ? "SHA256SUMS.txt is missing from this release; use Download setup.exe instead"
+    ? "SHA256SUMS.txt is missing from this release; download manually instead"
     : !autoAssetUrl
-    ? installKind === "portable"
-      ? "No portable .zip found in this release; use Download setup.exe instead"
-      : "No setup.exe found in this release"
+    ? "Matching release archive not found; download manually from GitHub Releases"
+    : installKind === "appimage"
+    ? "Downloads & SHA-256 verifies the new .AppImage, atomically replaces it, and relaunches"
+    : installKind === "linux_portable"
+    ? "Downloads & SHA-256 verifies the Linux portable .tar.gz, swaps binaries, and relaunches"
     : installKind === "portable"
     ? "Downloads & SHA-256 verifies the portable .zip, swaps PatchForge.exe + SteamSidecar.exe, and relaunches"
     : "Downloads & SHA-256 verifies setup.exe, runs a quick passive /UPDATE restart, and relaunches";
@@ -59,7 +101,7 @@ export function UpdateActions({
       <div className="flex items-start gap-2 min-w-0 text-[11px] text-zinc-300">
         <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
         <span>
-          Unsigned open-source release. Update automatically in-app (SHA-256 verified against{" "}
+          Open-source release verified against{" "}
           {updateInfo.checksumsUrl ? (
             <button
               type="button"
@@ -71,8 +113,12 @@ export function UpdateActions({
           ) : (
             "SHA256SUMS.txt"
           )}
-          ) or download <span className="font-mono text-zinc-200">setup.exe</span> to inspect and
-          install manually.
+          .{" "}
+          {isLinux
+            ? installKind === "linux_package"
+              ? "Download the updated .deb / .rpm package to upgrade your system install."
+              : "Update automatically in-app or download directly from GitHub Releases."
+            : "Update automatically in-app or download setup.exe to inspect and install manually."}
         </span>
       </div>
 
@@ -125,36 +171,51 @@ export function UpdateActions({
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          disabled={!canAutoUpdate}
-          onClick={onAutoUpdate}
-          title={autoTitle}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-xs font-semibold text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
-        >
-          {updating ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-          ) : (
-            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-          )}
-          <span>
-            {updating ? "Updating..." : "Auto-Update & Restart"}
-            {!updating && autoAssetSize ? ` (${formatBytes(autoAssetSize)})` : ""}
-          </span>
-        </button>
+        {installKind !== "linux_package" && (
+          <button
+            type="button"
+            disabled={!canAutoUpdate}
+            onClick={onAutoUpdate}
+            title={autoTitle}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-xs font-semibold text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+          >
+            {updating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>
+              {updating ? "Updating..." : "Auto-Update & Restart"}
+              {!updating && autoAssetSize ? ` (${formatBytes(autoAssetSize)})` : ""}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"
-          onClick={() => onOpenUrl(updateInfo.installerUrl ?? updateInfo.releaseUrl)}
-          title="Opens setup.exe download in your browser so you can inspect or run it manually"
+          onClick={() => onOpenUrl(manualUrl)}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-100 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70"
         >
           <Download className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
           <span>
-            Download setup.exe
-            {updateInfo.installerSize ? ` (${formatBytes(updateInfo.installerSize)})` : ""}
+            {manualLabel}
+            {manualSize ? ` (${formatBytes(manualSize)})` : ""}
           </span>
         </button>
+
+        {installKind === "linux_package" && updateInfo.linuxRpmUrl && (
+          <button
+            type="button"
+            onClick={() => onOpenUrl(updateInfo.linuxRpmUrl!)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-100 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70"
+          >
+            <Download className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>
+              Download .rpm
+              {updateInfo.linuxRpmSize ? ` (${formatBytes(updateInfo.linuxRpmSize)})` : ""}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

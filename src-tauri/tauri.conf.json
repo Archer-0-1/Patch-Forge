@@ -27,7 +27,10 @@
   "bundle": {
     "active": true,
     "targets": [
-      "nsis"
+      "nsis",
+      "deb",
+      "rpm",
+      "appimage"
     ],
     "publisher": "PatchForge",
     "copyright": "Copyright (c) 2026 PatchForge",
@@ -36,7 +39,8 @@
     "category": "Utility",
     "licenseFile": "../LICENSE",
     "externalBin": [
-      "binaries/SteamSidecar"
+      "binaries/SteamSidecar",
+      "binaries/patchforge-cli"
     ],
     "icon": [
       "icons/32x32.png",
@@ -50,10 +54,22 @@
         "type": "downloadBootstrapper"
       },
       "nsis": {
-        "installMode": "currentUser",
+        "installMode": "both",
         "compression": "lzma",
         "installerIcon": "icons/icon.ico",
+        "installerHooks": "./nsis/hooks.nsh",
         "displayLanguageSelector": false
+      }
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": []
+      },
+      "rpm": {
+        "depends": []
       }
     }
   }
