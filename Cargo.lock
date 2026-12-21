@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "patchforge"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "patchforge-core",
  "serde",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "patchforge-cli"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "patchforge-core"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bincode",
