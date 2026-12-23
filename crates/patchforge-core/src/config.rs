@@ -456,8 +456,8 @@ pub fn open_external_url_in_os(url: &str) -> Result<(), String> {
     validate_release_url(url)?;
     #[cfg(windows)]
     {
-        Command::new("explorer")
-            .arg(url)
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
