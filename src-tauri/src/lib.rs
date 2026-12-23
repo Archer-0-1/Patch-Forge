@@ -20,8 +20,10 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
-fn get_steam_status() -> bool {
-    is_steam_running()
+async fn get_steam_status() -> Result<bool, String> {
+    tokio::task::spawn_blocking(is_steam_running)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -30,8 +32,10 @@ fn get_saved_steam_account() -> Option<String> {
 }
 
 #[tauri::command]
-fn sign_out_steam() -> Result<(), String> {
-    sign_out_steam_with_sidecar(None)
+async fn sign_out_steam() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| sign_out_steam_with_sidecar(None))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -45,8 +49,10 @@ fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn get_system_info() -> SystemInfo {
-    get_system_info_core(None)
+async fn get_system_info() -> Result<SystemInfo, String> {
+    tokio::task::spawn_blocking(|| get_system_info_core(None))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -71,16 +77,20 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn clear_patch_cache() -> Result<u64, String> {
+async fn clear_patch_cache() -> Result<u64, String> {
     let settings = load_settings();
-    clear_patch_cache_core(&settings)
+    tokio::task::spawn_blocking(move || clear_patch_cache_core(&settings))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_installed_games() -> SteamDiscoveryResult {
+async fn list_installed_games() -> Result<SteamDiscoveryResult, String> {
     let settings = load_settings();
     let extra: Vec<PathBuf> = settings.custom_libraries.iter().map(PathBuf::from).collect();
-    list_installed_games_core(&extra)
+    tokio::task::spawn_blocking(move || list_installed_games_core(&extra))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -208,17 +218,29 @@ async fn execute_live_patch(
 }
 
 #[tauri::command]
-fn export_diagnostic_report(
+async fn export_diagnostic_report(
     game: Option<InstalledGame>,
     activity_log: Vec<String>,
     last_error: Option<String>,
 ) -> Result<DiagnosticExportResult, String> {
-    export_diagnostic_report_core(game.as_ref(), &activity_log, last_error.as_deref(), None, true)
+    tokio::task::spawn_blocking(move || {
+        export_diagnostic_report_core(
+            game.as_ref(),
+            &activity_log,
+            last_error.as_deref(),
+            None,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn clear_steam_update_queue(game: InstalledGame) -> Result<String, String> {
-    clear_steam_update_queue_core(&game)
+async fn clear_steam_update_queue(game: InstalledGame) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || clear_steam_update_queue_core(&game))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

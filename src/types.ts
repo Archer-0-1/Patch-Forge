@@ -14,6 +14,7 @@ export interface InstalledGame {
   drive_free_bytes: number;
   disabled_dlcs?: number[];
   depot_dlc_app_ids?: Record<string, number>;
+  has_steam_staged_update?: boolean;
 }
 
 export interface SteamDiscoveryResult {

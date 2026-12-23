@@ -7,11 +7,15 @@ using SteamKit2;
 using SteamKit2.Authentication;
 using SteamKit2.CDN;
 
-static void Emit(string type, object payload)
+var emitLock = new object();
+void Emit(string type, object payload)
 {
     var line = JsonSerializer.Serialize(new { type, payload });
-    Console.WriteLine(line);
-    Console.Out.Flush();
+    lock (emitLock)
+    {
+        Console.WriteLine(line);
+        Console.Out.Flush();
+    }
 }
 
 static string AppDataDir()
@@ -320,7 +324,9 @@ static async Task<(SteamClient Client, CallbackManager Manager, SteamUser User, 
 static async Task<T> WithCdnRetryAsync<T>(
     IReadOnlyList<Server> servers,
     Func<Server, CancellationToken, Task<T>> action,
-    CancellationToken outerCt = default)
+    CancellationToken outerCt = default,
+    int startServerIndex = 0,
+    int timeoutSeconds = 45)
 {
     if (servers.Count == 0)
         throw new Exception("No Steam CDN servers available.");
@@ -329,9 +335,9 @@ static async Task<T> WithCdnRetryAsync<T>(
     int maxAttempts = Math.Min(Math.Max(servers.Count, 4), 6);
     for (int attempt = 0; attempt < maxAttempts; attempt++)
     {
-        var server = servers[attempt % servers.Count];
+        var server = servers[(startServerIndex + attempt) % servers.Count];
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         try
         {
             return await action(server, timeoutCts.Token);
@@ -339,7 +345,7 @@ static async Task<T> WithCdnRetryAsync<T>(
         catch (Exception ex) when (attempt + 1 < maxAttempts && !outerCt.IsCancellationRequested)
         {
             lastEx = ex;
-            int delayMs = attempt switch { 0 => 400, 1 => 1200, _ => 2500 };
+            int delayMs = attempt switch { 0 => 300, 1 => 1000, _ => 2000 };
             await Task.Delay(delayMs, outerCt);
         }
     }
@@ -747,6 +753,8 @@ try
                 int totalChunks = uniqueChunks.Count;
                 long lastEmitMs = 0;
                 long totalBytes = uniqueChunks.Values.Sum(c => (long)c.UncompressedLength);
+                int workerCursor = 0;
+                int primaryPoolSize = Math.Max(1, Math.Min(servers.Count, 4));
 
                 await Parallel.ForEachAsync(
                     uniqueChunks,
@@ -782,6 +790,7 @@ try
                         }
 
                         var buf = new byte[chunk.UncompressedLength];
+                        int startServer = (int)((uint)Interlocked.Increment(ref workerCursor) % (uint)primaryPoolSize);
                         int written = await WithCdnRetryAsync(
                             servers,
                             async (srv, innerCt) =>
@@ -793,7 +802,9 @@ try
                                 }
                                 return n;
                             },
-                            ct);
+                            ct,
+                            startServerIndex: startServer,
+                            timeoutSeconds: 20);
 
                         var tmpDest = dest + ".tmp";
                         await using (var fs = File.Create(tmpDest))

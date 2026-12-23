@@ -26,6 +26,8 @@ pub struct InstalledGame {
     pub disabled_dlcs: Vec<u32>,
     #[serde(default)]
     pub depot_dlc_app_ids: HashMap<u32, u32>,
+    #[serde(default)]
+    pub has_steam_staged_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,9 +94,13 @@ pub fn path_matches_mount(target_key: &str, mount_key: &str) -> bool {
 /// Checks whether `steam.exe` (Windows) or Steam client (`steam` / `/ubuntu12_32/steam` on Unix)
 /// is currently running, without false-matching `SteamSidecar`.
 pub fn is_steam_running() -> bool {
-    let mut sys = System::new_with_specifics(
-        RefreshKind::new().with_processes(ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet)),
-    );
+    #[cfg(windows)]
+    let refresh = RefreshKind::new().with_processes(ProcessRefreshKind::new());
+    #[cfg(not(windows))]
+    let refresh = RefreshKind::new()
+        .with_processes(ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet));
+
+    let mut sys = System::new_with_specifics(refresh);
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     sys.processes().values().any(|p| {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
@@ -219,8 +225,8 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Queries available free bytes on the volume containing `path`.
-pub fn free_space_for_path(path: &Path) -> u64 {
+/// Queries available free bytes on the volume containing `path` using a pre-refreshed `Disks` snapshot.
+fn free_space_for_path_with_disks(path: &Path, disks: &Disks) -> u64 {
     let probe = if path.exists() {
         path.to_path_buf()
     } else {
@@ -230,7 +236,6 @@ pub fn free_space_for_path(path: &Path) -> u64 {
             .unwrap_or_else(|| path.to_path_buf())
     };
     let target_key = normalize_path_key(&probe);
-    let disks = Disks::new_with_refreshed_list();
     let mut best_len = 0usize;
     let mut best_free = 0u64;
 
@@ -242,6 +247,12 @@ pub fn free_space_for_path(path: &Path) -> u64 {
         }
     }
     best_free
+}
+
+/// Queries available free bytes on the volume containing `path`.
+pub fn free_space_for_path(path: &Path) -> u64 {
+    let disks = Disks::new_with_refreshed_list();
+    free_space_for_path_with_disks(path, &disks)
 }
 
 /// Fails with an actionable message if `appmanifest_<appid>.acf` is missing or not writable.
@@ -423,6 +434,7 @@ pub fn discover_installed_games_with_extra(extra_libs: &[PathBuf]) -> SteamDisco
         .collect();
 
     let active_wal_set = load_active_wal_dirs();
+    let disks = Disks::new_with_refreshed_list();
     let mut games = Vec::new();
     let mut seen_acfs: HashSet<(u32, String)> = HashSet::new();
 
@@ -437,7 +449,7 @@ pub fn discover_installed_games_with_extra(extra_libs: &[PathBuf]) -> SteamDisco
                 continue;
             };
             if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
-                if let Ok(mut game) = parse_appmanifest(&path, lib) {
+                if let Ok(mut game) = parse_appmanifest_with_disks(&path, lib, Some(&disks)) {
                     let key = (game.app_id, normalize_path_key(&path));
                     if game.app_id == 0 || !seen_acfs.insert(key) {
                         continue;
@@ -485,6 +497,14 @@ fn parse_kv_line(line: &str) -> Option<(&str, &str)> {
 }
 
 pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<InstalledGame> {
+    parse_appmanifest_with_disks(acf_path, library_path, None)
+}
+
+fn parse_appmanifest_with_disks(
+    acf_path: &Path,
+    library_path: &Path,
+    disks: Option<&Disks>,
+) -> Result<InstalledGame> {
     let text = fs::read_to_string(acf_path)?;
     let mut app_id = 0u32;
     let mut name = String::new();
@@ -496,12 +516,15 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
     let mut installed_depots = HashMap::new();
     let mut depot_dlc_app_ids = HashMap::new();
     let mut disabled_dlc_set = HashSet::new();
+    let mut has_steam_staged_update = false;
 
     let mut in_installed_depots = false;
+    let mut in_staged_depots = false;
     let mut in_user_config = false;
     let mut current_depot: Option<u32> = None;
     let mut brace_depth = 0i32;
     let mut depots_depth = 0i32;
+    let mut staged_depth = 0i32;
     let mut user_cfg_depth = 0i32;
 
     for line in text.lines() {
@@ -514,6 +537,9 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
             brace_depth -= 1;
             if in_installed_depots && brace_depth < depots_depth {
                 in_installed_depots = false;
+            }
+            if in_staged_depots && brace_depth < staged_depth {
+                in_staged_depots = false;
             }
             if in_user_config && brace_depth < user_cfg_depth {
                 in_user_config = false;
@@ -529,9 +555,21 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
             depots_depth = brace_depth + 1;
             continue;
         }
+        if trimmed == "\"StagedDepots\"" && brace_depth == 1 {
+            in_staged_depots = true;
+            staged_depth = brace_depth + 1;
+            continue;
+        }
         if (trimmed == "\"UserConfig\"" || trimmed == "\"MountedConfig\"") && brace_depth == 1 {
             in_user_config = true;
             user_cfg_depth = brace_depth + 1;
+            continue;
+        }
+
+        if in_staged_depots {
+            if trimmed.starts_with('"') {
+                has_steam_staged_update = true;
+            }
             continue;
         }
 
@@ -578,6 +616,16 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
                     "buildid" => build_id = v.to_string(),
                     "SizeOnDisk" => size_on_disk = v.parse().unwrap_or(0),
                     "StateFlags" => state_flags = v.parse().unwrap_or(4),
+                    "BytesStaged" | "StagingSize" => {
+                        if v.parse::<u64>().unwrap_or(0) > 0 {
+                            has_steam_staged_update = true;
+                        }
+                    }
+                    "SingleFileUpdateMode" => {
+                        if v.trim() == "1" {
+                            has_steam_staged_update = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -590,7 +638,10 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
         .join(&install_dir);
 
     let has_pending_wal = check_dir_for_wal(&full_install_path);
-    let drive_free_bytes = free_space_for_path(&full_install_path);
+    let drive_free_bytes = match disks {
+        Some(d) => free_space_for_path_with_disks(&full_install_path, d),
+        None => free_space_for_path(&full_install_path),
+    };
     let mut disabled_dlcs: Vec<u32> = disabled_dlc_set.into_iter().collect();
     disabled_dlcs.sort_unstable();
 
@@ -610,6 +661,7 @@ pub fn parse_appmanifest(acf_path: &Path, library_path: &Path) -> Result<Install
         drive_free_bytes,
         disabled_dlcs,
         depot_dlc_app_ids,
+        has_steam_staged_update,
     })
 }
 
@@ -902,6 +954,7 @@ fn rewrite_acf(
                     | "BytesStaged"
                     | "StagingSize"
                     | "ScheduledAutoUpdate"
+                    | "SingleFileUpdateMode"
                     | "UpdateResult" => {
                         out.push(format!("{}\"{}\"\t\t\"0\"", indent, k));
                         continue;
@@ -1072,5 +1125,54 @@ mod tests {
         let parsed = parse_appmanifest(&acf_path, lib).unwrap();
         assert_eq!(parsed.depot_dlc_app_ids.get(&3349320), Some(&3349320));
         assert_eq!(parsed.disabled_dlcs, vec![2849450, 3349320]);
+        assert!(!parsed.has_steam_staged_update);
+    }
+
+    #[test]
+    fn detects_steam_staged_update_and_resets_single_file_update_mode() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path();
+        let steamapps = lib.join("steamapps");
+        fs::create_dir_all(&steamapps).unwrap();
+        let acf_path = steamapps.join("appmanifest_2399830.acf");
+        let acf = r#""AppState"
+{
+	"appid"		"2399830"
+	"name"		"ARK: Survival Ascended"
+	"StateFlags"		"1206"
+	"installdir"		"ARK Survival Ascended"
+	"buildid"		"27485696"
+	"StagingSize"		"232285654098"
+	"BytesStaged"		"78216565395"
+	"SingleFileUpdateMode"		"1"
+	"InstalledDepots"
+	{
+		"2399831"
+		{
+			"manifest"		"2287735274231775698"
+		}
+	}
+	"StagedDepots"
+	{
+		"2399831"
+		{
+			"manifest"		"2424248935134205369"
+		}
+	}
+}"#;
+        fs::write(&acf_path, acf).unwrap();
+        let parsed = parse_appmanifest(&acf_path, lib).unwrap();
+        assert!(parsed.has_steam_staged_update);
+        assert_eq!(parsed.state_flags, 1206);
+
+        if !is_steam_running() {
+            clear_steam_queue_only(&acf_path).unwrap();
+            let reparsed = parse_appmanifest(&acf_path, lib).unwrap();
+            assert!(!reparsed.has_steam_staged_update);
+            assert_eq!(reparsed.state_flags, 4);
+            let text = fs::read_to_string(&acf_path).unwrap();
+            assert!(text.contains("\"SingleFileUpdateMode\"\t\t\"0\""));
+            assert!(!text.contains("StagedDepots"));
+        }
     }
 }

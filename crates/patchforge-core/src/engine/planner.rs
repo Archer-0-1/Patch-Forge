@@ -3,7 +3,9 @@ use crate::engine::manifest::{
 };
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MoveExtent {
@@ -98,41 +100,61 @@ pub fn schedule_extents(
     let mut by_src: Vec<usize> = (0..n).collect();
     by_src.sort_unstable_by_key(|&i| extents[i].src);
 
-    let mut prefix_max_end = vec![0u64; n];
-    let mut running_max = 0u64;
+    // Iterative max-end segment tree over `by_src` so overlapping interval queries
+    // run in O(log n + k) even when a large extent sits at a low source offset.
+    let seg_size = n.next_power_of_two();
+    let mut seg_max_end = vec![0u64; seg_size * 2];
     for (pos, &idx) in by_src.iter().enumerate() {
-        let end = extents[idx].src + extents[idx].len;
-        if end > running_max {
-            running_max = end;
-        }
-        prefix_max_end[pos] = running_max;
+        seg_max_end[seg_size + pos] = extents[idx].src.saturating_add(extents[idx].len);
+    }
+    for node in (1..seg_size).rev() {
+        seg_max_end[node] = seg_max_end[node * 2].max(seg_max_end[node * 2 + 1]);
     }
 
     // Edge u -> v means u MUST execute BEFORE v because v.dst overlaps u.src.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_degree = vec![0usize; n];
+    let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(64);
 
     for v in 0..n {
         let v_dst = extents[v].dst;
-        let v_end = v_dst + extents[v].len;
+        let v_end = v_dst.saturating_add(extents[v].len);
 
         let upper = by_src.partition_point(|&i| extents[i].src < v_end);
-        let mut pos = upper;
-        while pos > 0 {
-            pos -= 1;
-            if prefix_max_end[pos] <= v_dst {
-                break;
+        if upper == 0 || seg_max_end[1] <= v_dst {
+            continue;
+        }
+        stack.clear();
+        stack.push((1, 0, seg_size));
+        while let Some((node, left, right)) = stack.pop() {
+            if left >= upper || seg_max_end[node] <= v_dst {
+                continue;
             }
-            let u = by_src[pos];
-            if u != v && ranges_overlap(v_dst, extents[v].len, extents[u].src, extents[u].len) {
-                adj[u].push(v);
-                in_degree[v] += 1;
+            if right - left == 1 {
+                let u = by_src[left];
+                if u != v && ranges_overlap(v_dst, extents[v].len, extents[u].src, extents[u].len) {
+                    adj[u].push(v);
+                    in_degree[v] += 1;
+                }
+            } else {
+                let mid = (left + right) >> 1;
+                let right_node = node * 2 + 1;
+                if mid < upper && seg_max_end[right_node] > v_dst {
+                    stack.push((right_node, mid, right));
+                }
+                let left_node = node * 2;
+                if seg_max_end[left_node] > v_dst {
+                    stack.push((left_node, left, mid));
+                }
             }
         }
     }
 
     let mut done = vec![false; n];
     let mut queue: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut min_victim_heap: BinaryHeap<Reverse<(u64, usize)>> = (0..n)
+        .map(|i| Reverse((extents[i].len, i)))
+        .collect();
     let mut ops = Vec::with_capacity(n + 16);
     let mut spilled: Vec<(usize, u64, u64)> = Vec::new();
 
@@ -170,11 +192,15 @@ pub fn schedule_extents(
         }
 
         if remaining > 0 {
-            // Break cycle: pick the smallest remaining extent to minimize spill footprint.
-            let victim = (0..n)
-                .filter(|&i| !done[i])
-                .min_by_key(|&i| extents[i].len)
-                .expect("remaining > 0 guarantees a victim");
+            // Break cycle: pick the smallest remaining extent in O(log n) amortized time.
+            let victim = loop {
+                let Reverse((_, idx)) = min_victim_heap
+                    .pop()
+                    .expect("remaining > 0 guarantees a victim");
+                if !done[idx] {
+                    break idx;
+                }
+            };
 
             let ext = extents[victim];
             let spill_id = cycle_spills;
@@ -216,6 +242,15 @@ pub fn schedule_extents(
     (ops, cycle_spills, peak_ram_spill, disk_spill_bytes)
 }
 
+#[inline]
+fn ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// Diffs an old file manifest against a new file manifest and builds a complete in-place plan.
 pub fn build_file_plan(
     old_file: Option<&FileManifestEntry>,
@@ -223,13 +258,14 @@ pub fn build_file_plan(
     ram_budget_bytes: u64,
     block_map_buckets: usize,
 ) -> FilePatchPlan {
-    let mut old_by_hash: HashMap<String, Vec<&ChunkEntry>> = HashMap::new();
+    let mut old_by_hash: HashMap<Cow<'_, str>, Vec<&ChunkEntry>> =
+        HashMap::with_capacity(old_file.map(|f| f.chunks.len()).unwrap_or(0));
     let old_size = old_file.map(|f| f.total_size).unwrap_or(0);
 
     if let Some(old) = old_file {
         for c in &old.chunks {
             old_by_hash
-                .entry(c.sha1.to_ascii_lowercase())
+                .entry(ascii_lowercase_cow(&c.sha1))
                 .or_default()
                 .push(c);
         }
@@ -263,8 +299,8 @@ pub fn build_file_plan(
     };
 
     for new_chunk in &new_file.chunks {
-        let key = new_chunk.sha1.to_ascii_lowercase();
-        if let Some(candidates) = old_by_hash.get(key.as_str()) {
+        let key = ascii_lowercase_cow(&new_chunk.sha1);
+        if let Some(candidates) = old_by_hash.get(key.as_ref()) {
             if candidates
                 .iter()
                 .any(|c| c.offset == new_chunk.offset && c.uncompressed_len == new_chunk.uncompressed_len)
@@ -443,5 +479,29 @@ mod tests {
         let plan = build_file_plan(Some(&old_f), &new_f, 1024 * 1024, 16);
         assert_eq!(plan.report.cycle_spills, 1);
         assert_ne!(plan.plan_fingerprint("v1"), plan.plan_fingerprint("v2"));
+    }
+
+    #[test]
+    fn schedule_extents_handles_many_cycles_and_overlapping_src_efficiently() {
+        // 500 independent 2-cycles = 1,000 extents plus a large low-src extent
+        let mut extents = Vec::with_capacity(1001);
+        for i in 0..500u64 {
+            let base = (i + 1) * 1000;
+            extents.push(MoveExtent {
+                src: base,
+                dst: base + 500,
+                len: 500,
+            });
+            extents.push(MoveExtent {
+                src: base + 500,
+                dst: base,
+                len: 500,
+            });
+        }
+        let (ops, spills, peak_ram, disk_spill) = schedule_extents(&extents, 10 * 1024 * 1024);
+        assert_eq!(spills, 500);
+        assert_eq!(disk_spill, 0);
+        assert_eq!(peak_ram, 500 * 500);
+        assert_eq!(ops.len(), 1500); // 500 spills + 500 copies + 500 restores
     }
 }

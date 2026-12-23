@@ -5,8 +5,8 @@ use crate::config::{
     sanitize_diagnostic_text, work_dir_for, AppSettings,
 };
 use crate::engine::executor::{
-    execute_file_plan, select_fast_verify_offsets, verify_file_chunks_parallel,
-    verify_file_precondition, ExecutionConfig, FilePrecheck,
+    execute_file_plan_with_updates, select_fast_verify_offsets, verify_file_chunks_with_progress,
+    verify_file_precondition, ExecutionConfig, ExecutionUpdate, FilePrecheck,
 };
 use crate::engine::manifest::{
     DepotDiffInput, FileChangeKind, FileDryRunReport, FileManifestEntry, PatchDryRunReport,
@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::System;
 
 #[cfg(target_os = "linux")]
@@ -462,6 +462,20 @@ where
     )?;
     if let Err(e) = check_acf_writable(Path::new(&game.acf_path)) {
         report.warnings.push(e.to_string());
+    }
+    let repair_count = report
+        .files
+        .iter()
+        .filter(|f| f.status == FileChangeKind::Repair)
+        .count();
+    if game.has_steam_staged_update && repair_count > 0 {
+        report.warnings.insert(
+            0,
+            format!(
+                "Steam has a paused/in-progress staged update (StateFlags={}) and {} game file(s) are missing from the install folder (likely moved into steamapps/downloading/{}). Run Steam 'Verify integrity of game files' first to restore them, then exit Steam completely before using PatchForge.",
+                game.state_flags, repair_count, game.app_id
+            ),
+        );
     }
     append_runtime_log(
         "INFO",
@@ -920,6 +934,19 @@ where
         "Checking game files before downloading...".to_string(),
     ));
 
+    let total_manifest_files: usize = sorted_diffs
+        .iter()
+        .map(|d| {
+            d.new_manifest
+                .files
+                .iter()
+                .filter(|f| !f.is_directory() && !f.is_symlink())
+                .count()
+        })
+        .sum();
+    let mut checked_manifest_files = 0usize;
+    let mut last_check_emit = Instant::now() - Duration::from_secs(1);
+
     for diff in &sorted_diffs {
         if let Some(dlc_id) = is_disabled_absent_depot(
             game.app_id,
@@ -986,6 +1013,14 @@ where
                 continue;
             }
             let target_path = safe_join_relative(&install_root, &new_f.filename)?;
+            checked_manifest_files += 1;
+            if last_check_emit.elapsed() >= Duration::from_millis(150) {
+                last_check_emit = Instant::now();
+                on_event(PatchEvent::Status(format!(
+                    "Checking game files ({}/{}): {}",
+                    checked_manifest_files, total_manifest_files, new_f.filename
+                )));
+            }
             let raw_old_f = old_map.get(new_f.filename.as_str()).copied();
             let old_sz = raw_old_f.map(|f| f.total_size).unwrap_or(0) as i128;
             size_delta += (new_f.total_size as i128) - old_sz;
@@ -1103,29 +1138,35 @@ where
             .saturating_add(target_needed)
             .saturating_add(headroom);
         if target_drive_free_bytes > 0 && target_drive_free_bytes < combined_needed {
-            return Err(format!(
+            let msg = format!(
                 "Not enough free space on shared game + cache drive ({:.2} GB free, {:.2} GB required for diff chunks + WAL + growth).",
                 target_drive_free_bytes as f64 / 1_073_741_824.0,
                 combined_needed as f64 / 1_073_741_824.0
-            ));
+            );
+            append_runtime_log("ERROR", &format!("Precheck aborted: {}", msg));
+            return Err(msg);
         }
     } else {
         if cache_drive_free_bytes > 0 && cache_drive_free_bytes < total_dl_uncompressed {
-            return Err(format!(
+            let msg = format!(
                 "Not enough free space in chunk cache ({}) — {:.2} GB free, {:.2} GB required.",
                 work_dir.display(),
                 cache_drive_free_bytes as f64 / 1_073_741_824.0,
                 total_dl_uncompressed as f64 / 1_073_741_824.0
-            ));
+            );
+            append_runtime_log("ERROR", &format!("Precheck aborted: {}", msg));
+            return Err(msg);
         }
         let target_req = target_needed.saturating_add(headroom);
         if target_drive_free_bytes > 0 && target_drive_free_bytes < target_req {
-            return Err(format!(
+            let msg = format!(
                 "Not enough free space on game drive ({}) — {:.2} GB free, {:.2} GB required.",
                 install_root.display(),
                 target_drive_free_bytes as f64 / 1_073_741_824.0,
                 target_req as f64 / 1_073_741_824.0
-            ));
+            );
+            append_runtime_log("ERROR", &format!("Precheck aborted: {}", msg));
+            return Err(msg);
         }
     }
 
@@ -1202,6 +1243,7 @@ where
                 .map_err(|e| format!("Failed spawning chunk downloader: {}", e))?;
 
             let dl_started = Instant::now();
+            let mut last_dl_emit = Instant::now() - Duration::from_secs(1);
             run_sidecar_streaming(child, "download_complete", false, |ev| {
                 if ev.event_type == "download_progress" {
                     let done = ev.payload.get("done").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1210,6 +1252,11 @@ where
                         .get("total")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(depot_dl_bytes);
+                    let is_final = done >= depot_total;
+                    if !is_final && last_dl_emit.elapsed() < Duration::from_millis(100) {
+                        return;
+                    }
+                    last_dl_emit = Instant::now();
                     let elapsed_s = dl_started.elapsed().as_secs_f64().max(0.05);
                     let speed_mb_s = (done as f64 / (1024.0 * 1024.0)) / elapsed_s;
                     let overall_done = completed_dl_before_depot.saturating_add(done);
@@ -1282,7 +1329,9 @@ where
         )));
 
         let base_overall = overall_shift_done;
-        execute_file_plan(
+        let mut last_shift_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_status_stage = String::new();
+        execute_file_plan_with_updates(
             target_path,
             plan,
             &new_f.sha1,
@@ -1292,20 +1341,39 @@ where
                 std::fs::read(&p)
                     .map_err(|e| anyhow::anyhow!("Missing downloaded chunk {:?}: {}", p, e))
             },
-            |done, total| {
-                let current_overall = base_overall.saturating_add(done);
-                let elapsed_s = shift_started.elapsed().as_secs_f64().max(0.05);
-                let speed_mb_s = (current_overall as f64 / (1024.0 * 1024.0)) / elapsed_s;
-                on_event(PatchEvent::ShiftProgress {
-                    file: fname.clone(),
-                    done,
-                    total,
-                    file_index: file_idx + 1,
-                    file_count: total_files,
-                    overall_done: current_overall,
-                    overall_total: overall_shift_total,
-                    speed_mb_s,
-                });
+            |update| match update {
+                ExecutionUpdate::Progress { done, total } => {
+                    let is_final = done >= total;
+                    if !is_final && last_shift_emit.elapsed() < Duration::from_millis(100) {
+                        return;
+                    }
+                    last_shift_emit = Instant::now();
+                    let current_overall = base_overall.saturating_add(done);
+                    let elapsed_s = shift_started.elapsed().as_secs_f64().max(0.05);
+                    let speed_mb_s = (current_overall as f64 / (1024.0 * 1024.0)) / elapsed_s;
+                    on_event(PatchEvent::ShiftProgress {
+                        file: fname.clone(),
+                        done,
+                        total,
+                        file_index: file_idx + 1,
+                        file_count: total_files,
+                        overall_done: current_overall,
+                        overall_total: overall_shift_total,
+                        speed_mb_s,
+                    });
+                }
+                ExecutionUpdate::Status(stage) => {
+                    if stage != last_status_stage {
+                        last_status_stage = stage.to_string();
+                        on_event(PatchEvent::Status(format!(
+                            "{} ({}/{}): {}",
+                            stage,
+                            file_idx + 1,
+                            total_files,
+                            fname
+                        )));
+                    }
+                }
             },
         )
         .map_err(|e| {
@@ -1322,7 +1390,9 @@ where
 
         if !fast_mode || full_verify {
             on_event(PatchEvent::Status(format!(
-                "Verifying SHA-1: {}",
+                "Verifying SHA-1 ({}/{}): {}",
+                file_idx + 1,
+                total_files,
                 new_f.filename
             )));
             let verify_offsets: Option<Vec<u64>> = if full_verify {
@@ -1330,8 +1400,35 @@ where
             } else {
                 select_fast_verify_offsets(plan, new_f)
             };
-            let bad = verify_file_chunks_parallel(target_path, new_f, verify_offsets.as_deref())
-                .map_err(|e| e.to_string())?;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64)>(4);
+            let bad = std::thread::scope(|s| {
+                let handle = s.spawn(move || {
+                    let res = verify_file_chunks_with_progress(
+                        target_path,
+                        new_f,
+                        verify_offsets.as_deref(),
+                        |done, total| {
+                            let _ = tx.try_send((done, total));
+                        },
+                    );
+                    drop(tx);
+                    res
+                });
+                while let Ok((done, total)) = rx.recv() {
+                    let pct = ((done as f64 / total.max(1) as f64) * 100.0).min(100.0);
+                    on_event(PatchEvent::Status(format!(
+                        "Verifying SHA-1 ({}/{} · {:.0}%): {}",
+                        file_idx + 1,
+                        total_files,
+                        pct,
+                        new_f.filename
+                    )));
+                }
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Verification worker panicked"))?
+            })
+            .map_err(|e| e.to_string())?;
             if !bad.is_empty() {
                 let err = format!(
                     "Verification failed for {}: {} bad chunks (run Steam Verify Integrity).",
@@ -1495,6 +1592,7 @@ pub fn build_diagnostic_report_text(
             g.build_id, g.state_flags, g.branch
         ));
         lines.push(format!("Pending WAL Flag : {}", g.has_pending_wal));
+        lines.push(format!("Steam Staged     : {}", g.has_steam_staged_update));
         lines.push(format!("DisabledDLCs     : {:?}", g.disabled_dlcs));
         lines.push(format!("InstalledDepots  : {:?}", g.installed_depots));
         lines.push(format!("Depot DLC Map    : {:?}", g.depot_dlc_app_ids));

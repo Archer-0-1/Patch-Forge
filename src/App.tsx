@@ -235,10 +235,15 @@ export default function App() {
         }
       })
       .catch(() => {});
+    let steamPollInFlight = false;
     const timer = setInterval(async () => {
+      if (steamPollInFlight) return;
+      steamPollInFlight = true;
       try {
         setSteamRunning(await invoke<boolean>("get_steam_status"));
-      } catch {}
+      } catch {} finally {
+        steamPollInFlight = false;
+      }
     }, 3000);
 
     const unlisteners = [

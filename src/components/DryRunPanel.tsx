@@ -30,7 +30,7 @@ const STATUS_BADGE: Record<FileChangeKind, { label: string; cls: string }> = {
   },
 };
 
-export function DryRunPanel({ report }: DryRunPanelProps) {
+export const DryRunPanel = React.memo(function DryRunPanel({ report }: DryRunPanelProps) {
   const [fileQuery, setFileQuery] = useState("");
   const [showAllFiles, setShowAllFiles] = useState(false);
 
@@ -268,4 +268,4 @@ export function DryRunPanel({ report }: DryRunPanelProps) {
       </div>
     </div>
   );
-}
+});

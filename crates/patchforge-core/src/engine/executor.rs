@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
@@ -108,7 +109,7 @@ pub fn verify_file_precondition(
         }
         if !new_file.chunks.is_empty() {
             let f = File::open(target_path)?;
-            let sample = sample_indices(new_file.chunks.len(), 12);
+            let sample = select_precheck_sample_indices(old_file, new_file);
             let mut all_match_new = true;
             for idx in sample {
                 let c = &new_file.chunks[idx];
@@ -125,11 +126,11 @@ pub fn verify_file_precondition(
             }
             if all_match_new {
                 // If sizes or chunk lists differ from old_file, it's unambiguously the new build.
-                // Confirm full file chunks when old == new size to avoid false positives.
+                // Confirm full file chunks with immediate short-circuit when old == new size.
                 let same_as_old = old_file
                     .map(|o| o.total_size == new_file.total_size)
                     .unwrap_or(false);
-                if !same_as_old || verify_file_chunks_parallel(target_path, new_file, None)?.is_empty() {
+                if !same_as_old || verify_file_matches_all_chunks_fast(target_path, new_file)? {
                     return Ok(FilePrecheck::AlreadyUpToDate);
                 }
             }
@@ -183,6 +184,103 @@ fn sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Picks precheck sample chunks prioritizing chunks that actually DIFFER from `old_file`
+/// at the same offset. This prevents same-size large files (e.g. 19 GB `.ucas` with only a few MB
+/// changed) from false-matching on unchanged chunks and triggering an unnecessary full-file scan.
+fn select_precheck_sample_indices(
+    old_file: Option<&FileManifestEntry>,
+    new_file: &FileManifestEntry,
+) -> Vec<usize> {
+    let mut chosen = Vec::with_capacity(16);
+    let mut seen = HashSet::with_capacity(16);
+
+    if let Some(old) = old_file {
+        let old_by_offset: HashMap<u64, (&str, u64)> = old
+            .chunks
+            .iter()
+            .map(|c| (c.offset, (c.sha1.as_str(), c.uncompressed_len)))
+            .collect();
+
+        let diff_indices: Vec<usize> = new_file
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, nc)| match old_by_offset.get(&nc.offset) {
+                Some(&(old_sha1, old_len))
+                    if old_len == nc.uncompressed_len
+                        && old_sha1.eq_ignore_ascii_case(&nc.sha1) =>
+                {
+                    None
+                }
+                _ => Some(idx),
+            })
+            .collect();
+
+        if !diff_indices.is_empty() {
+            for pos in sample_indices(diff_indices.len(), 12) {
+                let idx = diff_indices[pos];
+                if seen.insert(idx) {
+                    chosen.push(idx);
+                }
+            }
+        }
+    }
+
+    let extra_target = if chosen.is_empty() { 12 } else { 4 };
+    for idx in sample_indices(new_file.chunks.len(), extra_target) {
+        if seen.insert(idx) {
+            chosen.push(idx);
+        }
+    }
+    chosen
+}
+
+fn verify_thread_count() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cpus.saturating_sub(2).clamp(1, 8)
+}
+
+/// Short-circuiting parallel full-file verification: returns `false` as soon as the first
+/// mismatched chunk is detected instead of hashing the entire file.
+fn verify_file_matches_all_chunks_fast(
+    target_path: &Path,
+    manifest: &FileManifestEntry,
+) -> Result<bool> {
+    let file = Arc::new(File::open(target_path)?);
+    let file_len = file.metadata()?.len();
+    if file_len != manifest.total_size {
+        return Ok(false);
+    }
+    let mut chunks: Vec<&ChunkEntry> = manifest.chunks.iter().collect();
+    chunks.sort_unstable_by_key(|c| c.offset);
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(verify_thread_count())
+        .build()?;
+
+    pool.install(|| {
+        chunks.into_par_iter().for_each(|chunk| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut buf = vec![0u8; chunk.uncompressed_len as usize];
+            if read_exact_at(&file, &mut buf, chunk.offset).is_err() {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+            let got_hex = hex::encode(Sha1::digest(&buf));
+            if !got_hex.eq_ignore_ascii_case(&chunk.sha1) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+    });
+
+    Ok(!failed.load(Ordering::Relaxed))
 }
 
 /// Computes the exact chunk offsets to verify during Fast Verify:
@@ -271,13 +369,17 @@ fn stream_file_to_spill(
     Ok(())
 }
 
-fn stream_spill_to_file(
+fn stream_spill_to_file<P>(
     dst_file: &File,
     dst_offset: u64,
     len: u64,
     spill_path: &Path,
     io_buf: &mut [u8],
-) -> Result<()> {
+    mut on_step: P,
+) -> Result<()>
+where
+    P: FnMut(u64),
+{
     let mut inp = File::open(spill_path)
         .with_context(|| format!("Missing spill file {:?}", spill_path))?;
     let mut done = 0u64;
@@ -286,8 +388,15 @@ fn stream_spill_to_file(
         inp.read_exact(&mut io_buf[..step])?;
         write_all_at(dst_file, &io_buf[..step], dst_offset + done)?;
         done += step as u64;
+        on_step(step as u64);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExecutionUpdate<'a> {
+    Progress { done: u64, total: u64 },
+    Status(&'a str),
 }
 
 pub fn execute_file_plan<F, P>(
@@ -295,12 +404,38 @@ pub fn execute_file_plan<F, P>(
     plan: &FilePatchPlan,
     expected_file_sha1: &str,
     config: &ExecutionConfig,
-    mut chunk_loader: F,
+    chunk_loader: F,
     mut on_progress: P,
 ) -> Result<()>
 where
     F: FnMut(&ChunkEntry) -> Result<Vec<u8>>,
     P: FnMut(u64, u64),
+{
+    execute_file_plan_with_updates(
+        target_path,
+        plan,
+        expected_file_sha1,
+        config,
+        chunk_loader,
+        |u| {
+            if let ExecutionUpdate::Progress { done, total } = u {
+                on_progress(done, total);
+            }
+        },
+    )
+}
+
+pub fn execute_file_plan_with_updates<F, U>(
+    target_path: &Path,
+    plan: &FilePatchPlan,
+    expected_file_sha1: &str,
+    config: &ExecutionConfig,
+    mut chunk_loader: F,
+    mut on_update: U,
+) -> Result<()>
+where
+    F: FnMut(&ChunkEntry) -> Result<Vec<u8>>,
+    U: FnMut(ExecutionUpdate<'_>),
 {
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -389,7 +524,10 @@ where
     }
     completed_bytes = completed_bytes.saturating_add(resume_window_bytes_done);
     if completed_bytes > 0 {
-        on_progress(completed_bytes, total_work);
+        on_update(ExecutionUpdate::Progress {
+            done: completed_bytes,
+            total: total_work,
+        });
     }
 
     let mut io_buf = vec![0u8; config.io_window_bytes.max(4096)];
@@ -444,7 +582,10 @@ where
                     write_all_at(&file, slice, write_off)?;
                     done += step as u64;
                     completed_bytes += step as u64;
-                    on_progress(completed_bytes, total_work);
+                    on_update(ExecutionUpdate::Progress {
+                        done: completed_bytes,
+                        total: total_work,
+                    });
                 }
 
                 if let Some(ref mut w) = wal {
@@ -454,6 +595,9 @@ where
             }
 
             PatchOp::Spill { spill_id, src, len } => {
+                if len >= 64 * 1024 * 1024 {
+                    on_update(ExecutionUpdate::Status("Spilling cycle dependency"));
+                }
                 let fits_in_ram = ram_used.saturating_add(len) <= config.ram_budget_bytes
                     && usize::try_from(len).is_ok();
 
@@ -498,18 +642,39 @@ where
             PatchOp::Restore { spill_id, dst, len } => {
                 if let Some(buf) = ram_spills.remove(&spill_id) {
                     ram_used = ram_used.saturating_sub(len);
-                    write_all_at(&file, &buf, dst)?;
+                    let mut written = 0u64;
+                    let chunk_step = io_buf.len().max(4096);
+                    while (written as usize) < buf.len() {
+                        let end = ((written as usize) + chunk_step).min(buf.len());
+                        write_all_at(&file, &buf[written as usize..end], dst + written)?;
+                        let step = (end - written as usize) as u64;
+                        written += step;
+                        completed_bytes += step;
+                        on_update(ExecutionUpdate::Progress {
+                            done: completed_bytes,
+                            total: total_work,
+                        });
+                    }
                 } else if let Some(ref w) = wal {
                     let p = w.spill_file_path(spill_id);
-                    stream_spill_to_file(&file, dst, len, &p, &mut io_buf)?;
+                    stream_spill_to_file(&file, dst, len, &p, &mut io_buf, |step| {
+                        completed_bytes += step;
+                        on_update(ExecutionUpdate::Progress {
+                            done: completed_bytes,
+                            total: total_work,
+                        });
+                    })?;
                 } else {
                     let p = fast_spill_dir.join(format!("spill_{}.bin", spill_id));
-                    stream_spill_to_file(&file, dst, len, &p, &mut io_buf)?;
+                    stream_spill_to_file(&file, dst, len, &p, &mut io_buf, |step| {
+                        completed_bytes += step;
+                        on_update(ExecutionUpdate::Progress {
+                            done: completed_bytes,
+                            total: total_work,
+                        });
+                    })?;
                     let _ = std::fs::remove_file(&p);
                 }
-
-                completed_bytes += len;
-                on_progress(completed_bytes, total_work);
 
                 if let Some(ref mut w) = wal {
                     file.sync_data()?;
@@ -518,6 +683,10 @@ where
                 }
             }
         }
+    }
+
+    if !plan.downloads.is_empty() && plan.downloads.len() >= 64 {
+        on_update(ExecutionUpdate::Status("Writing downloaded diff chunks"));
     }
 
     for chunk in &plan.downloads {
@@ -532,9 +701,13 @@ where
         }
         write_all_at(&file, &data, chunk.offset)?;
         completed_bytes += chunk.uncompressed_len;
-        on_progress(completed_bytes, total_work);
+        on_update(ExecutionUpdate::Progress {
+            done: completed_bytes,
+            total: total_work,
+        });
     }
 
+    on_update(ExecutionUpdate::Status("Flushing to disk"));
     file.set_len(plan.new_size)?;
     file.sync_all()?;
 
@@ -553,6 +726,18 @@ pub fn verify_file_chunks_parallel(
     manifest: &FileManifestEntry,
     only_offsets: Option<&[u64]>,
 ) -> Result<Vec<ChunkEntry>> {
+    verify_file_chunks_with_progress(target_path, manifest, only_offsets, |_, _| {})
+}
+
+pub fn verify_file_chunks_with_progress<P>(
+    target_path: &Path,
+    manifest: &FileManifestEntry,
+    only_offsets: Option<&[u64]>,
+    on_progress: P,
+) -> Result<Vec<ChunkEntry>>
+where
+    P: Fn(u64, u64) + Sync,
+{
     let file = Arc::new(File::open(target_path)?);
     let file_len = file.metadata()?.len();
     if file_len != manifest.total_size {
@@ -564,9 +749,7 @@ pub fn verify_file_chunks_parallel(
         );
     }
 
-    let verified_bytes = Arc::new(AtomicU64::new(0));
-
-    let chunks_to_check: Vec<&ChunkEntry> = if let Some(offsets) = only_offsets {
+    let mut chunks_to_check: Vec<&ChunkEntry> = if let Some(offsets) = only_offsets {
         let set: HashSet<u64> = offsets.iter().copied().collect();
         manifest
             .chunks
@@ -576,24 +759,51 @@ pub fn verify_file_chunks_parallel(
     } else {
         manifest.chunks.iter().collect()
     };
+    // Sort by offset so disk reads are sequential instead of random seeks.
+    chunks_to_check.sort_unstable_by_key(|c| c.offset);
 
-    let bad_chunks: Vec<ChunkEntry> = chunks_to_check
-        .into_par_iter()
-        .filter_map(|chunk| {
-            let mut buf = vec![0u8; chunk.uncompressed_len as usize];
-            if read_exact_at(&file, &mut buf, chunk.offset).is_err() {
-                return Some(chunk.clone());
-            }
-            let digest = Sha1::digest(&buf);
-            let got_hex = hex::encode(digest);
-            verified_bytes.fetch_add(chunk.uncompressed_len, Ordering::Relaxed);
-            if got_hex.eq_ignore_ascii_case(&chunk.sha1) {
-                None
-            } else {
-                Some(chunk.clone())
-            }
-        })
-        .collect();
+    let total_bytes: u64 = chunks_to_check
+        .iter()
+        .map(|c| c.uncompressed_len)
+        .sum::<u64>()
+        .max(1);
+    let verified_bytes = Arc::new(AtomicU64::new(0));
+    let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(verify_thread_count())
+        .build()?;
+
+    let bad_chunks: Vec<ChunkEntry> = pool.install(|| {
+        chunks_to_check
+            .into_par_iter()
+            .filter_map(|chunk| {
+                let mut buf = vec![0u8; chunk.uncompressed_len as usize];
+                let bad = if read_exact_at(&file, &mut buf, chunk.offset).is_err() {
+                    true
+                } else {
+                    let digest = Sha1::digest(&buf);
+                    let got_hex = hex::encode(digest);
+                    !got_hex.eq_ignore_ascii_case(&chunk.sha1)
+                };
+                let done = verified_bytes.fetch_add(chunk.uncompressed_len, Ordering::Relaxed)
+                    + chunk.uncompressed_len;
+                if done >= total_bytes {
+                    on_progress(total_bytes, total_bytes);
+                } else if let Ok(mut guard) = last_emit.try_lock() {
+                    if guard.elapsed() >= Duration::from_millis(120) {
+                        *guard = Instant::now();
+                        on_progress(done, total_bytes);
+                    }
+                }
+                if bad {
+                    Some(chunk.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    });
 
     Ok(bad_chunks)
 }
@@ -785,6 +995,81 @@ mod tests {
         write_all_at(&f, b"\xFF", ((num_chunks - 1) * chunk_sz + 128) as u64).unwrap();
         let bad = verify_file_chunks_parallel(&target, &new_m, Some(&offsets)).unwrap();
         assert_eq!(bad.len(), 1);
+    }
+
+    #[test]
+    fn precheck_samples_differing_chunks_for_same_size_file_and_emits_flush_status() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("same_size.ucas");
+        let chunk_sz = 4096usize;
+        let num_chunks = 200usize;
+        let mut raw = Vec::with_capacity(num_chunks * chunk_sz);
+        let mut old_chunks = Vec::with_capacity(num_chunks);
+        for i in 0..num_chunks {
+            let buf = vec![(i % 251) as u8; chunk_sz];
+            old_chunks.push(make_chunk(&buf, (i * chunk_sz) as u64));
+            raw.extend_from_slice(&buf);
+        }
+        std::fs::write(&target, &raw).unwrap();
+
+        let old_m = FileManifestEntry {
+            filename: "same_size.ucas".into(),
+            total_size: raw.len() as u64,
+            flags: 0,
+            sha1: String::new(),
+            link_target: None,
+            chunks: old_chunks.clone(),
+        };
+
+        // Only chunk #77 changes (not on the 12 evenly spaced sample indices!), same total size.
+        let new_chunk_data = vec![0xAB; chunk_sz];
+        let mut new_chunks = old_chunks;
+        new_chunks[77] = make_chunk(&new_chunk_data, (77 * chunk_sz) as u64);
+        let new_m = FileManifestEntry {
+            filename: "same_size.ucas".into(),
+            total_size: raw.len() as u64,
+            flags: 0,
+            sha1: String::new(),
+            link_target: None,
+            chunks: new_chunks,
+        };
+
+        let sampled = select_precheck_sample_indices(Some(&old_m), &new_m);
+        assert!(
+            sampled.contains(&77),
+            "precheck must prioritize differing chunk #77"
+        );
+        assert_eq!(
+            verify_file_precondition(&target, Some(&old_m), &new_m, true).unwrap(),
+            FilePrecheck::ReadyToPatch
+        );
+
+        let plan = build_file_plan(Some(&old_m), &new_m, 1024 * 1024, 16);
+        let cfg = ExecutionConfig {
+            io_window_bytes: 16384,
+            ram_budget_bytes: 1024 * 1024,
+            enable_wal: false,
+            simulate_crash_after_op: None,
+        };
+        let mut statuses: Vec<String> = Vec::new();
+        execute_file_plan_with_updates(
+            &target,
+            &plan,
+            "",
+            &cfg,
+            |_| Ok(new_chunk_data.clone()),
+            |u| {
+                if let ExecutionUpdate::Status(s) = u {
+                    statuses.push(s.to_string());
+                }
+            },
+        )
+        .unwrap();
+        assert!(statuses.iter().any(|s| s.contains("Flushing")));
+        assert_eq!(
+            verify_file_precondition(&target, Some(&old_m), &new_m, true).unwrap(),
+            FilePrecheck::AlreadyUpToDate
+        );
     }
 
     #[cfg(windows)]
