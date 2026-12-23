@@ -460,8 +460,8 @@ try
         finally
         {
             cts.Cancel();
-            steamClient.Disconnect();
-            await pumpTask;
+            try { steamClient.Disconnect(); } catch { }
+            try { await pumpTask; } catch { }
         }
         return 0;
     }
@@ -515,8 +515,8 @@ try
         finally
         {
             cts.Cancel();
-            steamClient.Disconnect();
-            await pumpTask;
+            try { steamClient.Disconnect(); } catch { }
+            try { await pumpTask; } catch { }
         }
         return 0;
     }
@@ -821,8 +821,8 @@ try
         finally
         {
             cts.Cancel();
-            steamClient.Disconnect();
-            await pumpTask;
+            try { steamClient.Disconnect(); } catch { }
+            try { await pumpTask; } catch { }
         }
     }
     return 0;
