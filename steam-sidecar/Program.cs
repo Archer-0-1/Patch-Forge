@@ -275,12 +275,27 @@ static async Task SaveSessionAsync(string accountName, string refreshToken)
     await WritePrivateTextFileAsync(TokenFilePath(), json);
 }
 
-static async Task<(SteamClient Client, CallbackManager Manager, SteamUser User, SteamApps Apps, SteamContent Content, Task PumpTask, CancellationTokenSource Cts)> ConnectAsync()
+static async Task<(SteamClient Client, CallbackManager Manager, SteamUser User, SteamApps Apps, SteamContent Content, Task PumpTask, CancellationTokenSource Cts)> ConnectAsync(
+    Action<string>? onStatus = null)
 {
-    Exception? lastEx = null;
-    for (int attempt = 1; attempt <= 3; attempt++)
+    var protocols = new[]
     {
-        var steamClient = new SteamClient();
+        (Label: "WebSocket+TCP", Proto: ProtocolTypes.WebSocket | ProtocolTypes.Tcp),
+        (Label: "TCP", Proto: ProtocolTypes.Tcp),
+        (Label: "WebSocket", Proto: ProtocolTypes.WebSocket),
+    };
+
+    Exception? lastEx = null;
+    for (int i = 0; i < protocols.Length; i++)
+    {
+        var (label, proto) = protocols[i];
+        if (i > 0)
+        {
+            onStatus?.Invoke($"Retrying Steam connection ({label})...");
+        }
+
+        var config = SteamConfiguration.Create(b => b.WithProtocolTypes(proto));
+        var steamClient = new SteamClient(config);
         var manager = new CallbackManager(steamClient);
         var steamUser = steamClient.GetHandler<SteamUser>()!;
         var steamApps = steamClient.GetHandler<SteamApps>()!;
@@ -306,19 +321,23 @@ static async Task<(SteamClient Client, CallbackManager Manager, SteamUser User, 
         try
         {
             steamClient.Connect();
-            await connectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            await connectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
             return (steamClient, manager, steamUser, steamApps, steamContent, pumpTask, cts);
         }
-        catch (Exception ex) when (attempt < 3)
+        catch (Exception ex)
         {
             lastEx = ex;
             cts.Cancel();
-            try { steamClient.Disconnect(); } catch { }
-            try { await pumpTask; } catch { }
-            await Task.Delay(500 * attempt);
+            _ = Task.Run(() => { try { steamClient.Disconnect(); } catch { } });
+            try { await pumpTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            if (i + 1 < protocols.Length)
+            {
+                await Task.Delay(400 * (i + 1));
+            }
         }
     }
-    throw lastEx ?? new Exception("Failed connecting to Steam CM.");
+    throw new Exception(
+        $"Could not connect to Steam network ({lastEx?.Message ?? "timed out"}). Check Windows Firewall, antivirus, or VPN rules for SteamSidecar.");
 }
 
 static async Task<T> WithCdnRetryAsync<T>(
@@ -423,7 +442,7 @@ try
         }
 
         Emit("login_status", "Connecting to Steam network...");
-        var (steamClient, manager, steamUser, _, _, pumpTask, cts) = await ConnectAsync();
+        var (steamClient, manager, steamUser, _, _, pumpTask, cts) = await ConnectAsync(msg => Emit("login_status", msg));
         try
         {
             var loggedOnTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -431,12 +450,13 @@ try
             manager.Subscribe<SteamClient.DisconnectedCallback>(_ =>
                 loggedOnTcs.TrySetException(new Exception("Disconnected from Steam CM during logon.")));
 
+            Emit("login_status", "Connected to Steam. Verifying credentials...");
             var authSession = await steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(
                 new AuthSessionDetails
                 {
                     Username = creds.Username.Trim(),
                     Password = creds.Password,
-                    DeviceFriendlyName = "PatchForge CLI",
+                    DeviceFriendlyName = "PatchForge",
                     IsPersistentSession = true,
                     Authenticator = new StdioAuthenticator(),
                 });
@@ -466,8 +486,8 @@ try
         finally
         {
             cts.Cancel();
-            try { steamClient.Disconnect(); } catch { }
-            try { await pumpTask; } catch { }
+            _ = Task.Run(() => { try { steamClient.Disconnect(); } catch { } });
+            try { await pumpTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
         return 0;
     }
@@ -475,7 +495,7 @@ try
     if (cmd == "login-qr")
     {
         Emit("login_status", "Connecting to Steam network...");
-        var (steamClient, manager, steamUser, _, _, pumpTask, cts) = await ConnectAsync();
+        var (steamClient, manager, steamUser, _, _, pumpTask, cts) = await ConnectAsync(msg => Emit("login_status", msg));
         try
         {
             var loggedOnTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -483,6 +503,7 @@ try
             manager.Subscribe<SteamClient.DisconnectedCallback>(_ =>
                 loggedOnTcs.TrySetException(new Exception("Disconnected from Steam CM during logon.")));
 
+            Emit("login_status", "Connected to Steam. Requesting QR code...");
             var authSession = await steamClient.Authentication.BeginAuthSessionViaQRAsync(
                 new AuthSessionDetails
                 {
@@ -521,8 +542,8 @@ try
         finally
         {
             cts.Cancel();
-            try { steamClient.Disconnect(); } catch { }
-            try { await pumpTask; } catch { }
+            _ = Task.Run(() => { try { steamClient.Disconnect(); } catch { } });
+            try { await pumpTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
         return 0;
     }

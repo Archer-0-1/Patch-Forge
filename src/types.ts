@@ -116,6 +116,14 @@ export interface PatchProgressState {
 
 export type AppView = "patcher" | "selftest" | "settings";
 
+export type SteamLoginMode = "qr" | "credentials";
+
+export interface SteamAuthCodePrompt {
+  kind: "device" | "email" | string;
+  email?: string | null;
+  previousIncorrect: boolean;
+}
+
 export interface LogEntry {
   id: number;
   time: string;

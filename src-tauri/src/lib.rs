@@ -10,14 +10,26 @@ use engine::synthetic_test::{run_synthetic_crash_benchmark, SyntheticTestResult}
 use patcher::{
     clear_patch_cache_core, clear_steam_update_queue_core, execute_live_patch_core,
     export_diagnostic_report_core, fetch_update_dry_run_core, get_system_info_core, is_patching,
-    list_installed_games_core, start_steam_qr_login_core, DiagnosticExportResult, DryRunEvent,
-    LoginEvent, PatchEvent, SystemInfo,
+    list_installed_games_core, start_steam_credentials_login_core, start_steam_qr_login_core,
+    DiagnosticExportResult, DryRunEvent, LoginEvent, PatchEvent, SystemInfo,
 };
 use sidecar::{cancel_active_sidecar, sign_out_steam_with_sidecar};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
+
+static PENDING_GUARD_CODE_TX: Mutex<Option<mpsc::Sender<Result<String, String>>>> =
+    Mutex::new(None);
+
+fn cancel_pending_guard_code(reason: &str) {
+    if let Ok(mut guard) = PENDING_GUARD_CODE_TX.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+}
 
 #[tauri::command]
 async fn get_steam_status() -> Result<bool, String> {
@@ -103,11 +115,13 @@ async fn run_benchmark(size_mb: usize) -> Result<SyntheticTestResult, String> {
 
 #[tauri::command]
 fn cancel_steam_qr_login() -> Result<(), String> {
+    cancel_pending_guard_code("Steam login cancelled.");
     cancel_active_sidecar()
 }
 
 #[tauri::command]
 async fn start_steam_qr_login(app: AppHandle) -> Result<serde_json::Value, String> {
+    cancel_pending_guard_code("Switched to Steam QR login.");
     tokio::task::spawn_blocking(move || {
         start_steam_qr_login_core(None, |ev| match ev {
             LoginEvent::Status(msg) => {
@@ -127,6 +141,87 @@ async fn start_steam_qr_login(app: AppHandle) -> Result<serde_json::Value, Strin
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn start_steam_credentials_login(
+    app: AppHandle,
+    username: String,
+    password: String,
+) -> Result<serde_json::Value, String> {
+    let user = username.trim().to_string();
+    if user.is_empty() || password.is_empty() {
+        return Err("Steam username and password cannot be empty.".to_string());
+    }
+    cancel_pending_guard_code("Replaced by a new login attempt.");
+    tokio::task::spawn_blocking(move || {
+        let res = start_steam_credentials_login_core(
+            None,
+            &user,
+            &password,
+            |ev| match ev {
+                LoginEvent::Status(msg) => {
+                    let _ = app.emit("steam-login-status", msg);
+                }
+                LoginEvent::AuthCodeRequired {
+                    kind,
+                    email,
+                    previous_incorrect,
+                } => {
+                    let _ = app.emit(
+                        "steam-auth-code-required",
+                        serde_json::json!({
+                            "kind": kind,
+                            "email": email,
+                            "previousIncorrect": previous_incorrect,
+                        }),
+                    );
+                }
+                LoginEvent::Success { account_name } => {
+                    let _ = app.emit(
+                        "steam-login-success",
+                        serde_json::json!({ "accountName": account_name }),
+                    );
+                }
+                LoginEvent::QrUrl(_) => {}
+            },
+            |_kind, _email, _prev_bad| {
+                let (tx, rx) = mpsc::channel::<Result<String, String>>();
+                {
+                    let mut guard = PENDING_GUARD_CODE_TX
+                        .lock()
+                        .map_err(|_| "Internal lock poisoned.".to_string())?;
+                    *guard = Some(tx);
+                }
+                let received = rx
+                    .recv()
+                    .map_err(|_| "Steam Guard prompt cancelled.".to_string())?;
+                if let Ok(mut guard) = PENDING_GUARD_CODE_TX.lock() {
+                    *guard = None;
+                }
+                received
+            },
+        );
+        cancel_pending_guard_code("Steam login ended.");
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn submit_steam_guard_code(code: String) -> Result<(), String> {
+    let trimmed = code.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Steam Guard code cannot be empty.".to_string());
+    }
+    let tx = PENDING_GUARD_CODE_TX
+        .lock()
+        .map_err(|_| "Internal lock poisoned.".to_string())?
+        .take()
+        .ok_or_else(|| "No active Steam Guard prompt waiting for a code.".to_string())?;
+    tx.send(Ok(trimmed))
+        .map_err(|_| "Steam login session closed before code was received.".to_string())
 }
 
 #[tauri::command]
@@ -316,6 +411,8 @@ pub fn run() {
             list_installed_games,
             run_benchmark,
             start_steam_qr_login,
+            start_steam_credentials_login,
+            submit_steam_guard_code,
             cancel_steam_qr_login,
             fetch_update_dry_run,
             execute_live_patch,

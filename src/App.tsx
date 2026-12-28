@@ -37,7 +37,9 @@ import type {
   LogEntry,
   PatchDryRunReport,
   PatchProgressState,
+  SteamAuthCodePrompt,
   SteamDiscoveryResult,
+  SteamLoginMode,
   SyntheticTestResult,
   SystemInfo,
   UpdateCheckResult,
@@ -66,10 +68,16 @@ export default function App() {
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
 
   const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [loginMode, setLoginMode] = useState<SteamLoginMode>("qr");
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const [steamAccount, setSteamAccount] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginStatus, setLoginStatus] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [authCodePrompt, setAuthCodePrompt] = useState<SteamAuthCodePrompt | null>(null);
+  const loginAttemptRef = useRef(0);
+  const loginModeRef = useRef<SteamLoginMode>("qr");
+  const loginActiveRef = useRef(false);
   const [banner, setBanner] = useState<{ level: "success" | "error"; text: string } | null>(null);
   const [closeBlockedMsg, setCloseBlockedMsg] = useState<string | null>(null);
 
@@ -247,18 +255,46 @@ export default function App() {
     }, 3000);
 
     const unlisteners = [
-      listen<{ url: string }>("steam-qr-url", (e) => setQrUrl(e.payload.url)),
-      listen<string>("steam-login-status", (e) => {
-        setLoginStatus(e.payload);
-        addLog(e.payload);
+      listen<{ url: string }>("steam-qr-url", (e) => {
+        if (loginModeRef.current === "qr" && loginActiveRef.current) {
+          setQrUrl(e.payload.url);
+        }
       }),
+      listen<string>("steam-login-status", (e) => {
+        if (loginActiveRef.current) {
+          setLoginStatus(e.payload);
+          addLog(e.payload);
+        }
+      }),
+      listen<{ kind: string; email?: string | null; previousIncorrect?: boolean }>(
+        "steam-auth-code-required",
+        (e) => {
+          if (loginModeRef.current !== "credentials" || !loginActiveRef.current) return;
+          setAuthCodePrompt({
+            kind: e.payload.kind,
+            email: e.payload.email ?? null,
+            previousIncorrect: Boolean(e.payload.previousIncorrect),
+          });
+          setLoginError(null);
+          setLoginStatus(
+            e.payload.kind === "email"
+              ? "Waiting for Steam Guard email code..."
+              : "Waiting for Steam Guard 2FA code..."
+          );
+        }
+      ),
       listen<{ accountName?: string }>("steam-login-success", (e) => {
         if (e.payload.accountName) {
+          loginActiveRef.current = false;
+          loginModeRef.current = "qr";
           setSteamAccount(e.payload.accountName);
           setQrUrl(null);
           setLoginStatus(null);
+          setLoginError(null);
+          setAuthCodePrompt(null);
           setLoginLoading(false);
           setLoginModalOpen(false);
+          setLoginMode("qr");
           setBanner({
             level: "success",
             text: `Signed in to Steam as ${e.payload.accountName} (encrypted locally).`,
@@ -342,45 +378,152 @@ export default function App() {
     }
   };
 
-  const handleQrLogin = async () => {
+  const startQrSession = async () => {
+    const attemptId = ++loginAttemptRef.current;
+    loginModeRef.current = "qr";
+    loginActiveRef.current = true;
     setLoginModalOpen(true);
+    setLoginMode("qr");
     setLoginLoading(true);
     setQrUrl(null);
+    setLoginError(null);
+    setAuthCodePrompt(null);
     setBanner(null);
     setLoginStatus("Connecting to Steam network...");
     addLog("Starting Steam Mobile QR session...");
     try {
       const res = await invoke<{ accountName?: string }>("start_steam_qr_login");
+      if (attemptId !== loginAttemptRef.current) return;
       if (res?.accountName) {
+        loginActiveRef.current = false;
+        loginModeRef.current = "qr";
         setSteamAccount(res.accountName);
         setQrUrl(null);
         setLoginStatus(null);
+        setLoginError(null);
+        setAuthCodePrompt(null);
         setLoginModalOpen(false);
+        setLoginMode("qr");
         setBanner({
           level: "success",
           text: `Signed in to Steam as ${res.accountName} (encrypted locally).`,
         });
       }
     } catch (err) {
+      if (attemptId !== loginAttemptRef.current) return;
       const msg = String(err);
-      if (!msg.toLowerCase().includes("killed") && !msg.toLowerCase().includes("error")) {
+      if (!msg.toLowerCase().includes("killed") && !msg.toLowerCase().includes("cancelled")) {
         addLog(`Steam login error: ${msg}`, "error");
       } else {
         addLog(`Steam login stopped: ${msg}`, "warn");
       }
       setLoginStatus(null);
-      setLoginModalOpen(false);
+      setLoginError(msg);
       setBanner({ level: "error", text: `Steam login failed: ${msg}` });
     } finally {
-      setLoginLoading(false);
+      if (attemptId === loginAttemptRef.current) {
+        loginActiveRef.current = false;
+        setLoginLoading(false);
+      }
+    }
+  };
+
+  const handleQrLogin = () => {
+    void startQrSession();
+  };
+
+  const handleSwitchLoginMode = async (nextMode: SteamLoginMode) => {
+    loginAttemptRef.current += 1;
+    loginActiveRef.current = false;
+    loginModeRef.current = nextMode;
+    setQrUrl(null);
+    setLoginStatus(null);
+    setLoginError(null);
+    setAuthCodePrompt(null);
+    setLoginLoading(false);
+    setLoginMode(nextMode);
+    try {
+      await invoke("cancel_steam_qr_login");
+    } catch {}
+    if (nextMode === "qr") {
+      void startQrSession();
+    }
+  };
+
+  const handleCredentialsLogin = async (username: string, password: string) => {
+    const attemptId = ++loginAttemptRef.current;
+    loginModeRef.current = "credentials";
+    loginActiveRef.current = true;
+    setLoginLoading(true);
+    setLoginError(null);
+    setAuthCodePrompt(null);
+    setBanner(null);
+    setLoginStatus("Connecting to Steam network...");
+    addLog("Starting Steam credential sign-in...");
+    try {
+      const res = await invoke<{ accountName?: string }>("start_steam_credentials_login", {
+        username,
+        password,
+      });
+      if (attemptId !== loginAttemptRef.current) return;
+      if (res?.accountName) {
+        loginActiveRef.current = false;
+        loginModeRef.current = "qr";
+        setSteamAccount(res.accountName);
+        setLoginStatus(null);
+        setLoginError(null);
+        setAuthCodePrompt(null);
+        setLoginModalOpen(false);
+        setLoginMode("qr");
+        setBanner({
+          level: "success",
+          text: `Signed in to Steam as ${res.accountName} (encrypted locally).`,
+        });
+      }
+    } catch (err) {
+      if (attemptId !== loginAttemptRef.current) return;
+      const msg = String(err);
+      if (!msg.toLowerCase().includes("killed") && !msg.toLowerCase().includes("cancelled")) {
+        addLog(`Steam login error: ${msg}`, "error");
+      } else {
+        addLog(`Steam login stopped: ${msg}`, "warn");
+      }
+      setAuthCodePrompt(null);
+      setLoginStatus(null);
+      setLoginError(msg);
+    } finally {
+      if (attemptId === loginAttemptRef.current) {
+        loginActiveRef.current = false;
+        setLoginLoading(false);
+      }
+    }
+  };
+
+  const handleSubmitGuardCode = async (code: string) => {
+    setLoginError(null);
+    setAuthCodePrompt(null);
+    setLoginStatus("Verifying Steam Guard code...");
+    try {
+      await invoke("submit_steam_guard_code", { code });
+    } catch (err) {
+      const msg = String(err);
+      setLoginError(msg);
+      setLoginStatus(null);
+      addLog(`Steam Guard code error: ${msg}`, "error");
     }
   };
 
   const handleCancelQrLogin = async () => {
+    loginAttemptRef.current += 1;
+    loginActiveRef.current = false;
+    loginModeRef.current = "qr";
     setLoginModalOpen(false);
+    setLoginMode("qr");
     setLoginLoading(false);
     setQrUrl(null);
     setLoginStatus(null);
+    setLoginError(null);
+    setAuthCodePrompt(null);
     try {
       await invoke("cancel_steam_qr_login");
     } catch {}
@@ -1085,9 +1228,17 @@ export default function App() {
 
       <QrLoginModal
         open={loginModalOpen}
+        mode={loginMode}
         qrUrl={qrUrl}
         loginStatus={loginStatus}
+        loginError={loginError}
+        loading={loginLoading}
+        authCodePrompt={authCodePrompt}
         tokenStorageHint={tokenStorageLabel}
+        onSwitchMode={handleSwitchLoginMode}
+        onRetryQr={handleQrLogin}
+        onSubmitCredentials={handleCredentialsLogin}
+        onSubmitGuardCode={handleSubmitGuardCode}
         onCancel={handleCancelQrLogin}
       />
     </div>
